@@ -53,11 +53,23 @@ export interface RecipientPreflightResult {
   blocking_reasons: string[];
 }
 
+export interface AuthenticatedMcpCaller {
+  issuer: string;
+  subject: string;
+  clientId: string;
+}
+
+export interface DeliveryAuthzenConfig {
+  endpoint: string;
+  token: string;
+}
+
 export interface McpToolDeps {
   baseDir: string;
   fetchImpl: FetchLike;
   getNowMs: () => number;
   getAllowedFileRoot: () => string;
+  deliveryAuthzen?: DeliveryAuthzenConfig;
   inboxCache: Map<string, CachedInboxItem>;
   setInboxCacheEntry: (envelopeId: string, item: CachedInboxItem) => void;
   getVerifiedRecipientTofuInfo: (

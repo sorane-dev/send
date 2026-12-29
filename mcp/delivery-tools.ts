@@ -42,8 +42,9 @@ import {
   verifyProfileAuditChain,
   type DeliveryDraftRecord,
 } from './profile-store.js';
+import { evaluateAuthzen } from '../worker/authzen-evaluation.js';
 import { SERVER_INFO } from './catalog.js';
-import type { JsonRpcResponse, McpLoadedContext, McpToolDeps } from './tool-context.js';
+import type { AuthenticatedMcpCaller, JsonRpcResponse, McpLoadedContext, McpToolDeps } from './tool-context.js';
 
 export async function handleDeliveryToolCall(
   id: string | number | null,
@@ -51,11 +52,13 @@ export async function handleDeliveryToolCall(
   args: Record<string, unknown>,
   ctx: McpLoadedContext,
   deps: McpToolDeps,
+  caller?: AuthenticatedMcpCaller,
 ): Promise<JsonRpcResponse | null> {
   const {
     baseDir,
     fetchImpl,
     getNowMs,
+    deliveryAuthzen,
     inboxCache,
     getVerifiedRecipientTofuInfo,
     primaryRelayUrl,
@@ -419,6 +422,35 @@ export async function handleDeliveryToolCall(
           id,
           result: jsonToolResult({ error_code: 'invalid_human_approval', reason: check.reason }, true),
         };
+      }
+    }
+
+    if (deliveryAuthzen) {
+      const decision = await evaluateAuthzen(deliveryAuthzen, {
+        subject: {
+          type: 'workload', id: ctx.profile.agentDid,
+          properties: { principal_did: ctx.profile.principalDid },
+        },
+        action: { name: 'send_deliver_document' },
+        resource: { type: 'send-recipient', id: draft.recipient_did },
+        context: {
+          document_kind: draftKind,
+          ...(caller ? {
+            oauth_issuer: caller.issuer, oauth_subject: caller.subject, oauth_client_id: caller.clientId,
+          } : {}),
+        },
+      }, fetchImpl);
+      if (decision !== 'allow') {
+        const error = decision === 'deny' ? 'delivery_authorization_denied' : 'delivery_authorization_unavailable';
+        await appendAuditEntry(ctx.profile, {
+          action: 'policy_denied',
+          docId: draft.doc_id,
+          recipientDid: draft.recipient_did,
+          delegationDigest: ctx.delegationDigest,
+          taskId,
+          detail: error,
+        }, baseDir);
+        return { jsonrpc: '2.0', id, result: jsonToolResult({ error_code: error }, true) };
       }
     }
 

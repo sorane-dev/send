@@ -28,8 +28,19 @@ test('CLI + MCP Server end-to-end: dynamic scoped tools, HITL draft/approve/send
     const store = createMemoryDeliveryRelayStore();
     const blobStore = createMemoryBlobStore();
     const threadStore = createMemoryDeliveryThreadStore();
+    const deliveryAuthzen = { endpoint: 'https://pdp.example.test/access/v1/evaluation', token: 'test-pep-token' };
+    const evaluations = [];
+    let evaluationResponse = () => Response.json({ decision: false });
+    let submitted = 0;
     const callRelay = async (input, init) => {
       const req = input instanceof Request ? input : new Request(String(input), init);
+      if (req.url === deliveryAuthzen.endpoint) {
+        assert.equal(init.redirect, 'manual');
+        assert.equal(req.headers.get('authorization'), 'Bearer ' + deliveryAuthzen.token);
+        evaluations.push(await req.json());
+        return evaluationResponse();
+      }
+      if (new URL(req.url).pathname.endsWith('/submit')) submitted++;
       const res = await dispatchDeliveryRelay(req, store, { blobStore, threadStore });
       assert.ok(res);
       return res;
@@ -127,7 +138,7 @@ test('CLI + MCP Server end-to-end: dynamic scoped tools, HITL draft/approve/send
     assert.equal(parseToolText(roDenied).error_code, 'insufficient_delegation_scope');
 
     // 4. Worker-bot MCP end-to-end flow
-    const mcp = createSendMcpHandler({ profileName: 'worker-bot', baseDir: workDir, fetchImpl: callRelay });
+    const mcp = createSendMcpHandler({ profileName: 'worker-bot', baseDir: workDir, fetchImpl: callRelay, deliveryAuthzen });
     const rwToolsResp = await mcp.handleMessage({ jsonrpc: '2.0', id: 10, method: 'tools/list' });
     const rwToolNames = rwToolsResp.result.tools.map((t) => t.name);
     assert.ok(rwToolNames.includes('send_create_draft'));
@@ -194,6 +205,7 @@ test('CLI + MCP Server end-to-end: dynamic scoped tools, HITL draft/approve/send
     });
     assert.equal(unapprovedDeliver.result.isError, true);
     assert.equal(parseToolText(unapprovedDeliver).error_code, 'human_approval_required');
+    assert.equal(evaluations.length, 0);
 
     // Principal countersigns the draft via CLI
     const approved = await runSendCli(
@@ -203,7 +215,28 @@ test('CLI + MCP Server end-to-end: dynamic scoped tools, HITL draft/approve/send
     assert.equal(approved.code, 0);
     assert.equal(approved.output.doc_sha256, draft.doc_sha256);
 
-    // Deliver succeeds with SubmissionReceiptCredential
+    const caller = { issuer: 'https://oauth.example.test', subject: 'verified-caller', clientId: 'send-client' };
+    const sendDraft = {
+      jsonrpc: '2.0', id: 15, method: 'tools/call',
+      params: { name: 'send_deliver_document', arguments: { draft_id: draft.draft_id, task_id: 'task-e2e-1' } },
+    };
+    const denied = await mcp.handleMessage(sendDraft, { caller });
+    assert.equal(parseToolText(denied).error_code, 'delivery_authorization_denied');
+    assert.deepEqual(evaluations[0], {
+      subject: { type: 'workload', id: rwInit.output.agent_did, properties: { principal_did: principalDid } },
+      resource: { type: 'send-recipient', id: principalDid },
+      action: { name: 'send_deliver_document' },
+      context: {
+        document_kind: 'document', oauth_issuer: caller.issuer, oauth_subject: caller.subject, oauth_client_id: caller.clientId,
+      },
+    });
+    evaluationResponse = () => Response.json({ decision: 'true' });
+    const unavailable = await mcp.handleMessage(sendDraft, { caller });
+    assert.equal(parseToolText(unavailable).error_code, 'delivery_authorization_unavailable');
+    assert.equal(submitted, 0);
+
+    // A permit authorizes the approved draft and produces the normal submission receipt.
+    evaluationResponse = () => Response.json({ decision: true });
     const deliverResp = await mcp.handleMessage({
       jsonrpc: '2.0',
       id: 15,
@@ -214,6 +247,10 @@ test('CLI + MCP Server end-to-end: dynamic scoped tools, HITL draft/approve/send
     assert.equal(delivered.human_approved, true);
     assert.match(delivered.envelope_id, /^[a-f0-9]{64}$/);
     assert.ok(delivered.submission_receipt);
+    assert.equal(submitted, 1);
+    evaluationResponse = () => Response.json({ decision: false });
+    assert.equal(parseToolText(await mcp.handleMessage(sendDraft, { caller })).error_code, 'delivery_authorization_denied');
+    assert.equal(submitted, 1, 'Retries obtain a new decision before sending a prepared envelope');
 
     // List inbox (redacted bodies) -> Open envelope (untrusted marker + verified_actor)
     const listResp = await mcp.handleMessage({

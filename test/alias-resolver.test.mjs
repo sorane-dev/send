@@ -214,7 +214,10 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
   assert.equal(selfGitRes.status, 403);
   assert.equal((await selfGitRes.json()).error, 'idp_alias_requires_verification');
 
-  for (const reserved of ['web:example.gov.jp', 'matrix:@alice:example.org']) {
+  for (const reserved of [
+    'web:example.gov.jp', 'matrix:@alice:example.org',
+    'oidc:sub:issuer:subject', 'digital-auth:sub:issuer:subject', 'gbizid:sub:issuer:subject',
+  ]) {
     const res = await bindAuthed(alice, store, options, {
       alias_key: reserved,
       trust_level: 'self_asserted',

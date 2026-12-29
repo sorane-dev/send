@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import type { FetchLike } from './git-provider.js';
-import { readJsonObject } from './request-body.js';
+import { evaluateAuthzen, type AuthzenDecision } from './authzen-evaluation.js';
 
 export interface OidcAliasAuthzenConfig {
   endpoint: string;
@@ -9,7 +9,7 @@ export interface OidcAliasAuthzenConfig {
   token: string;
 }
 
-export type OrganizationAliasDecision = 'allow' | 'deny' | 'unavailable';
+export type OrganizationAliasDecision = AuthzenDecision;
 
 export function organizationAliasEvaluation(issuer: string, subject: string, alias: string) {
   return {
@@ -25,27 +25,5 @@ export async function evaluateOrganizationAlias(
   fetcher: FetchLike = fetch,
 ): Promise<OrganizationAliasDecision> {
   if (request.subject.properties.issuer !== config.issuer) return 'deny';
-  try {
-    const response = await fetcher(config.endpoint, {
-      method: 'POST',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(2000),
-      headers: {
-        authorization: `Bearer ${config.token}`,
-        'content-type': 'application/json',
-        accept: 'application/json',
-      },
-      body: JSON.stringify(request),
-    });
-    if (response.status !== 200 || response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
-      await response.body?.cancel();
-      return 'unavailable';
-    }
-    const result = await readJsonObject(response, 16 * 1024);
-    if (result?.decision === true) return 'allow';
-    if (result?.decision === false) return 'deny';
-  } catch {
-    return 'unavailable';
-  }
-  return 'unavailable';
+  return evaluateAuthzen(config, request, fetcher);
 }

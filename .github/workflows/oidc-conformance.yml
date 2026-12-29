@@ -7,6 +7,7 @@ on:
       - '.github/workflows/oidc-conformance.yml'
       - 'deploy/oidc-registration/**'
       - 'worker/*oidc*.ts'
+      - 'worker/authzen-evaluation.ts'
       - 'worker/delivery-relay.ts'
       - 'worker/relay-*.ts'
       - 'worker/index.ts'

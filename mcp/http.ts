@@ -23,6 +23,7 @@ export interface McpHttpOptions {
   baseDir: string;
   fetchImpl?: typeof fetch;
   relayFetch?: SendMcpOptions['fetchImpl'];
+  deliveryAuthzen?: SendMcpOptions['deliveryAuthzen'];
 }
 
 function httpsUrl(value: string): URL {
@@ -80,6 +81,7 @@ export function createMcpHttpHandler(options: McpHttpOptions): (req: Request) =>
     const handler = existing?.handler ?? createSendMcpHandler({
       profileName: grant.profile, fileRoot, baseDir: profileRoot,
       ...(options.relayFetch ? { fetchImpl: options.relayFetch } : {}),
+      ...(options.deliveryAuthzen ? { deliveryAuthzen: options.deliveryAuthzen } : {}),
     });
     profiles.set(grant.profile, { handler, fileRoot });
     handlers.set(key, {
@@ -185,7 +187,10 @@ export function createMcpHttpHandler(options: McpHttpOptions): (req: Request) =>
     }
     const reply = await entry.handler.handleMessage(
       body as unknown as JsonRpcRequest,
-      effectiveOAuthScopes ? { allowedScopes: effectiveOAuthScopes } : undefined,
+      {
+        ...(effectiveOAuthScopes ? { allowedScopes: effectiveOAuthScopes } : {}),
+        caller: { issuer: options.authorizationServer, subject: token.sub, clientId: token.client_id },
+      },
     );
     if (!reply) return new Response(null, { status: 202, headers: RESPONSE_HEADERS });
     const result = body.method === 'server/discover' && reply.result

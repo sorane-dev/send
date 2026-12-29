@@ -44,3 +44,29 @@ header out of proxy logs.
 
 The HTTP adapter uses single JSON responses. Local clients can use the packaged
 stdio transport with either the modern request metadata or a 2025 handshake.
+
+## Organization policy for document delivery
+
+Set `SORANE_SEND_DELIVERY_AUTHZEN_ENDPOINT` to the PDP's HTTPS Access Evaluation
+endpoint and supply its PEP credential as `SORANE_SEND_DELIVERY_AUTHZEN_TOKEN`
+in the server environment. Both settings are required to enable the policy.
+For monban, register a dedicated PEP client and use its configured PEP API key.
+These settings apply to the HTTP and stdio transports.
+
+After checking the delegation, recipient manifest and any required human
+approval, `send_deliver_document` asks the PDP for a fresh decision before
+sealing or submitting the draft. The evaluation contains:
+
+| AuthZEN field | Value |
+|---|---|
+| Subject | `workload`, with the delegated agent DID and its verified `principal_did` |
+| Action | `send_deliver_document` |
+| Resource | `send-recipient`, with the pinned recipient DID |
+| Context | The draft's `document_kind`, plus the verified OAuth caller's issuer, subject and client ID for HTTP calls |
+
+The evaluation JSON excludes the message body, document contents, caller
+credentials and human approval proof. The document kind describes the requested operation and is
+subject to any payload constraints in the delegation. Denial or an unusable
+PDP response blocks delivery and is recorded in the Send audit log. Retries
+also obtain a fresh decision, including when the draft already has a prepared
+envelope.

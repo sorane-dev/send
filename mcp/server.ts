@@ -65,7 +65,9 @@ import {
   type VerifiedX5ChainInfo,
 } from './helpers.js';
 import type {
+  AuthenticatedMcpCaller,
   CachedInboxItem,
+  DeliveryAuthzenConfig,
   JsonRpcRequest,
   JsonRpcResponse,
   McpLoadedContext,
@@ -73,7 +75,27 @@ import type {
   VerifiedTrustLevel,
 } from './tool-context.js';
 
-export { verifyX5ChainWithIacaPems, type VerifiedX5ChainInfo, type JsonRpcRequest, type JsonRpcResponse };
+export {
+  verifyX5ChainWithIacaPems,
+  type AuthenticatedMcpCaller,
+  type DeliveryAuthzenConfig,
+  type VerifiedX5ChainInfo,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+};
+
+function deliveryAuthzenConfig(config?: DeliveryAuthzenConfig): DeliveryAuthzenConfig | undefined {
+  const endpoint = config?.endpoint ?? process.env.SORANE_SEND_DELIVERY_AUTHZEN_ENDPOINT?.trim();
+  const token = config?.token ?? process.env.SORANE_SEND_DELIVERY_AUTHZEN_TOKEN?.trim();
+  if (endpoint === undefined && token === undefined) return undefined;
+  const invalid = 'Configure an HTTPS delivery AuthZEN endpoint and a PEP API token';
+  const url = endpoint && URL.canParse(endpoint) ? new URL(endpoint) : null;
+  if (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash
+    || !token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
+    throw new Error(invalid);
+  }
+  return { endpoint: url.href, token };
+}
 
 export interface SendMcpOptions {
   profileName: string;
@@ -81,11 +103,14 @@ export interface SendMcpOptions {
   fileRoot?: string;
   fetchImpl?: FetchLike;
   nowMs?: () => number;
+  deliveryAuthzen?: DeliveryAuthzenConfig;
 }
 
 export interface SendMcpCallOptions {
   /** Optional outer transport scope ceiling (e.g. OAuth token scopes) intersected with Profile E delegation scopes. */
   allowedScopes?: readonly string[];
+  /** Verified OAuth caller identity for AuthZEN document delivery evaluations. */
+  caller?: AuthenticatedMcpCaller;
 }
 
 export interface SendMcpHandler {
@@ -106,6 +131,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
   const baseDir = options.baseDir ?? defaultSendHomeDir();
   const fetchImpl: FetchLike = options.fetchImpl ?? ((input, init) => fetch(input, init));
   const getNowMs = options.nowMs ?? (() => Date.now());
+  const deliveryAuthzen = deliveryAuthzenConfig(options.deliveryAuthzen);
   const getAllowedFileRoot = (): string => options.fileRoot ?? (process.env.SORANE_SEND_FILE_ROOT?.trim() || process.cwd());
 
   const inboxCache = new Map<string, CachedInboxItem>();
@@ -293,6 +319,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
   const handleMessageInner = async (
     req: JsonRpcRequest,
     outerAllowedScopes?: readonly string[],
+    caller?: AuthenticatedMcpCaller,
   ): Promise<JsonRpcResponse | null> => {
       const id = req.id ?? null;
       // Notifications (no id) do not receive a JSON-RPC response.
@@ -878,6 +905,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             fetchImpl,
             getNowMs,
             getAllowedFileRoot,
+            deliveryAuthzen,
             inboxCache,
             setInboxCacheEntry,
             getVerifiedRecipientTofuInfo,
@@ -888,7 +916,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             jsonToolResult,
           };
 
-          const deliveryResponse = await handleDeliveryToolCall(id, toolName, args, ctx, toolDeps);
+          const deliveryResponse = await handleDeliveryToolCall(id, toolName, args, ctx, toolDeps, caller);
           if (deliveryResponse) return deliveryResponse;
 
           const oid4vpResponse = await handleOid4vpToolCall(id, toolName, args, ctx, toolDeps);
@@ -928,7 +956,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
         });
       }
       const next = executionQueue.then(async () => {
-        const response = await handleMessageInner(req, callOptions?.allowedScopes);
+        const response = await handleMessageInner(req, callOptions?.allowedScopes, callOptions?.caller);
         if (response?.result && (version === MCP_PROTOCOL_VERSION || req.method === 'server/discover')) {
           return { ...response, result: { ...response.result, resultType: 'complete' } };
         }

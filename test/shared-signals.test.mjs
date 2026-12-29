@@ -18,7 +18,9 @@ test('signed Shared Signals affect only aliases backed by the exact issuer and s
   const key = await crypto.subtle.exportKey('jwk', keys.publicKey);
   const config = { issuer, audience: 'send', jwks: { keys: [{ ...key, kid: 'issuer-key', use: 'sig' }] } };
   const options = { ...deliveryRelayOptionsFromEnv({ DELIVERY_SSF_RECEIVER: JSON.stringify(config) }), nowMs: () => now * 1000 };
+  const accountSubject = 'oidc:sub:example:pairwise';
   for (const [alias, iss, sub] of [
+    [accountSubject, issuer, subject],
     ['corp:jp:8000012010038', issuer, subject],
     ['google:hd:other.example', 'https://other-idp.example', subject],
     ['google:hd:another.example', issuer, 'another-subject'],
@@ -26,9 +28,16 @@ test('signed Shared Signals affect only aliases backed by the exact issuer and s
     await store.bindAlias({
       alias_key: alias, did: 'did:example:alice', key_hash: '0'.repeat(64),
       trust_level: 'idp_verified', display_name: 'Example organization', oidc_subject: sub,
-      attestation: { kind: 'oidc', issuer: iss, verification_version: 2, verified_at: now * 1000 }, updated_at: now * 1000,
+      attestation: { kind: 'oidc', issuer: iss, subject: alias, verification_version: 2, verified_at: now * 1000 }, updated_at: now * 1000,
     });
   }
+  await store.bindAccount({
+    subject: accountSubject, provider: 'oidc', host: 'idp.example', username: 'alice',
+    display_name: 'Alice', did: 'did:example:alice', key_hash: '0'.repeat(64), updated_at: now * 1000,
+  });
+  const lookupAccount = () => dispatchDeliveryRelay(new Request(
+    `${origin}/api/delivery/v1/accounts?subject=${encodeURIComponent(accountSubject)}`,
+  ), store, options);
   const resolve = (alias = 'corp:jp:8000012010038') => dispatchDeliveryRelay(
     new Request(`${origin}/api/delivery/v1/aliases/resolve?alias=${encodeURIComponent(alias)}`), store, options,
   );
@@ -45,6 +54,7 @@ test('signed Shared Signals affect only aliases backed by the exact issuer and s
     method: 'POST', headers: { 'content-type': 'application/secevent+jwt' }, body,
   }), store, opts);
 
+  assert.equal((await lookupAccount()).status, 200);
   const stopped = await token(disabled);
   assert.equal((await push(stopped, {})).status, 404);
   const wrongAudience = await push(await token(disabled, { aud: 'another-receiver' }));
@@ -65,6 +75,8 @@ test('signed Shared Signals affect only aliases backed by the exact issuer and s
   assert.equal(await accepted.text(), '');
   assert.equal((await push(stopped)).status, 202);
   assert.equal((await resolve()).status, 404);
+  assert.equal((await resolve(accountSubject)).status, 404);
+  assert.equal((await lookupAccount()).status, 404);
   assert.equal((await resolve('google:hd:other.example')).status, 200);
   assert.equal((await resolve('google:hd:another.example')).status, 200);
   assert.equal((await push(await token(enabled, { iat: now - 1 }))).status, 202);
@@ -72,6 +84,7 @@ test('signed Shared Signals affect only aliases backed by the exact issuer and s
   assert.equal((await resolve()).status, 404, 'Disable wins when timestamps tie');
   assert.equal((await push(await token(enabled, { iat: now + 1 }))).status, 202);
   assert.equal((await push(stopped)).status, 202);
+  assert.equal((await lookupAccount()).status, 200);
   const restored = await (await resolve()).json();
   assert.equal(restored.trust_level, 'idp_verified');
   assert.equal(Object.hasOwn(restored, 'oidc_subject'), false);
