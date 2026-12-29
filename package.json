@@ -33,6 +33,8 @@
     "wasm:fetch": "node scripts/fetch-mark-wasm.mjs",
     "build:contact-bundle": "npm run build && node scripts/build-site-contact-bundle.mjs",
     "pack:mcp": "npm run build && node scripts/pack-mcp.mjs",
+    "release:check": "node scripts/check-release-readiness.mjs",
+    "ops:drill": "npm run build && node scripts/ops-readiness-drill.mjs",
     "send:cli": "node mcp/cli.js",
     "send:mcp": "node mcp/server.js"
   },
