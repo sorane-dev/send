@@ -8,6 +8,7 @@ on:
       - 'deploy/oidc-registration/**'
       - 'worker/*oidc*.ts'
       - 'worker/delivery-relay.ts'
+      - 'worker/relay-*.ts'
       - 'worker/index.ts'
       - 'package-lock.json'
 
