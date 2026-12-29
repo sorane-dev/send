@@ -169,7 +169,10 @@ impl RelayStore for SqliteRelayStore {
         key_hash: &KeyHash,
         manifest: &EndpointManifest,
     ) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let existing_seq: Option<u64> = conn
             .query_row(
                 "SELECT seq FROM manifests WHERE key_hash = ?1",
@@ -196,7 +199,10 @@ impl RelayStore for SqliteRelayStore {
         &self,
         key_hash: &KeyHash,
     ) -> Result<Option<EndpointManifest>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let json: Option<String> = conn
             .query_row(
                 "SELECT json FROM manifests WHERE key_hash = ?1",
@@ -215,7 +221,10 @@ impl RelayStore for SqliteRelayStore {
         bucket: &KeyHash,
         expires_at: u64,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute(
             "INSERT INTO challenges (nonce, bucket, expires_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(nonce) DO UPDATE SET bucket = excluded.bucket, expires_at = excluded.expires_at",
@@ -233,7 +242,7 @@ impl RelayStore for SqliteRelayStore {
     ) -> Result<bool, StoreError> {
         self.conn
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .execute(
                 "DELETE FROM challenges WHERE nonce = ?1 AND bucket = ?2 AND expires_at > ?3",
                 params![nonce, bucket.0.to_hex(), now_ms as i64],
@@ -249,7 +258,10 @@ impl RelayStore for SqliteRelayStore {
         bucket: &KeyHash,
         expires_at: u64,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute(
             "INSERT INTO sessions (token, did, bucket, expires_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(token) DO UPDATE SET did = excluded.did, bucket = excluded.bucket, expires_at = excluded.expires_at",
@@ -264,7 +276,10 @@ impl RelayStore for SqliteRelayStore {
         token: &str,
         now_ms: u64,
     ) -> Result<Option<(DidJwk, KeyHash)>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let row: Option<(String, String, i64)> = conn
             .query_row(
                 "SELECT did, bucket, expires_at FROM sessions WHERE token = ?1",
@@ -297,7 +312,10 @@ impl RelayStore for SqliteRelayStore {
         token: &str,
         record: DelegatedSessionRecord,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let json =
             serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
         conn.execute(
@@ -314,7 +332,10 @@ impl RelayStore for SqliteRelayStore {
         token: &str,
         now_ms: u64,
     ) -> Result<Option<DelegatedSessionRecord>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let row: Option<(String, i64)> = conn
             .query_row(
                 "SELECT record_json, expires_at FROM delegated_sessions WHERE token = ?1",
@@ -340,7 +361,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn delete_delegated_session(&self, token: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute(
             "DELETE FROM delegated_sessions WHERE token = ?1",
             params![token],
@@ -355,7 +379,10 @@ impl RelayStore for SqliteRelayStore {
         items: Vec<(EnvelopeId, Vec<u8>)>,
         now_ms: u64,
     ) -> Result<(Vec<EnvelopeId>, Vec<EnvelopeId>), StoreError> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tx = conn
             .transaction()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -415,7 +442,10 @@ impl RelayStore for SqliteRelayStore {
         since_ms: u64,
         cursor: Option<(u64, EnvelopeId)>,
     ) -> Result<Vec<StoredEnvelope>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn
             .prepare(
                 "SELECT envelope_id, cose_bytes, received_at FROM envelopes
@@ -468,7 +498,7 @@ impl RelayStore for SqliteRelayStore {
         bucket: &KeyHash,
         envelope: &EnvelopeId,
     ) -> Result<bool, StoreError> {
-        self.conn.lock().unwrap().query_row(
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).query_row(
             "SELECT EXISTS(SELECT 1 FROM envelopes WHERE recipient_bucket = ?1 AND envelope_id = ?2)",
             params![bucket.0.to_hex(), envelope.0.to_hex()], |row| row.get(0),
         ).map_err(|error| StoreError::Internal(error.to_string()))
@@ -479,7 +509,10 @@ impl RelayStore for SqliteRelayStore {
         recipient_bucket: &KeyHash,
         ids: &[EnvelopeId],
     ) -> Result<Vec<EnvelopeId>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let bucket_hex = recipient_bucket.0.to_hex();
         let mut removed = Vec::new();
         for id in ids {
@@ -497,7 +530,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn count_inbox(&self, recipient_bucket: &KeyHash) -> Result<usize, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM envelopes WHERE recipient_bucket = ?1",
@@ -517,7 +553,10 @@ impl RelayStore for SqliteRelayStore {
         recipients: &[KeyHash],
         expires_at: Option<u64>,
     ) -> Result<BlobOutcome, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let blob_hex = blob_id.0.to_hex();
         let owner_hex = owner.0.to_hex();
         let existing: Option<(String, String)> = conn
@@ -567,7 +606,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn get_blob_meta(&self, blob_id: &BlobId) -> Result<Option<BlobMeta>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let row: Option<(String, String, i64, Option<i64>)> = conn
             .query_row(
                 "SELECT owner, recipients_json, size_bytes, expires_at FROM blob_meta WHERE blob_id = ?1",
@@ -598,7 +640,10 @@ impl RelayStore for SqliteRelayStore {
         blob_id: &BlobId,
         caller: &KeyHash,
     ) -> Result<BlobAckOutcome, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let blob_hex = blob_id.0.to_hex();
         let row: Option<(String, String)> = conn
             .query_row(
@@ -652,7 +697,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn delete_blob(&self, blob_id: &BlobId) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let blob_hex = blob_id.0.to_hex();
         let changed = conn
             .execute(
@@ -669,7 +717,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn put_subscription(&self, sub: NotificationSubscription) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let bucket_hex = sub.recipient_bucket.0.to_hex();
         let exists: Option<i64> = conn
             .query_row(
@@ -705,7 +756,10 @@ impl RelayStore for SqliteRelayStore {
         &self,
         bucket: &KeyHash,
     ) -> Result<Vec<NotificationSubscription>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn
             .prepare("SELECT record_json FROM notifications WHERE recipient_bucket = ?1")
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -725,7 +779,10 @@ impl RelayStore for SqliteRelayStore {
         bucket: &KeyHash,
         subscription_id: &str,
     ) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let changed = conn
             .execute(
                 "DELETE FROM notifications WHERE subscription_id = ?1 AND recipient_bucket = ?2",
@@ -745,7 +802,10 @@ impl RelayStore for SqliteRelayStore {
         recipient_receipt: Option<DeliveryReceiptCredential>,
         updated_at: u64,
     ) -> Result<DeliveryReceiptRecord, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| StoreError::Internal(error.to_string()))?;
@@ -811,7 +871,10 @@ impl RelayStore for SqliteRelayStore {
         recipient: Option<KeyHash>,
     ) -> Result<Vec<DeliveryReceiptRecord>, StoreError> {
         read_receipts(
-            &self.conn.lock().unwrap(),
+            &self
+                .conn
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
             &envelope_id.0.to_hex(),
             recipient,
         )
@@ -824,7 +887,7 @@ impl RelayStore for SqliteRelayStore {
     ) -> Result<Option<AccountSignal>, StoreError> {
         self.conn
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .query_row(
                 "SELECT issued_at,disabled FROM oidc_signals WHERE issuer=?1 AND sub=?2",
                 params![issuer, sub],
@@ -844,14 +907,17 @@ impl RelayStore for SqliteRelayStore {
         sub: &str,
         next: AccountSignal,
     ) -> Result<(), StoreError> {
-        self.conn.lock().unwrap().execute("INSERT INTO oidc_signals VALUES (?1,?2,?3,?4)
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute("INSERT INTO oidc_signals VALUES (?1,?2,?3,?4)
           ON CONFLICT(issuer,sub) DO UPDATE SET issued_at=excluded.issued_at, disabled=excluded.disabled
           WHERE (excluded.issued_at,excluded.disabled) > (issued_at,disabled)",params![issuer,sub,next.issued_at as i64,next.disabled]).map_err(|e|StoreError::Internal(e.to_string()))?;
         Ok(())
     }
 
     async fn bind_alias(&self, record: AliasBindingRecord) -> Result<AliasBindOutcome, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| StoreError::Internal(error.to_string()))?;
@@ -893,7 +959,10 @@ impl RelayStore for SqliteRelayStore {
         if previous.alias_key != next.alias_key {
             return Ok(false);
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let existing: Option<String> = conn
             .query_row(
                 "SELECT record_json FROM aliases WHERE alias_key = ?1",
@@ -921,7 +990,10 @@ impl RelayStore for SqliteRelayStore {
         &self,
         record: AliasBindingRecord,
     ) -> Result<AliasBindingRecord, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let json =
             serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
         conn.execute(
@@ -934,7 +1006,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn get_alias(&self, alias_key: &str) -> Result<Option<AliasBindingRecord>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let json: Option<String> = conn
             .query_row(
                 "SELECT record_json FROM aliases WHERE alias_key = ?1",
@@ -948,7 +1023,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn bind_account(&self, record: AccountBindingRecord) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let json =
             serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
         conn.execute(
@@ -961,7 +1039,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn get_account(&self, subject: &str) -> Result<Option<AccountBindingRecord>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let json: Option<String> = conn
             .query_row(
                 "SELECT record_json FROM accounts WHERE subject = ?1",
@@ -975,7 +1056,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn put_storage_bucket(&self, record: StorageBucketRecord) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tx = conn
             .transaction()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1025,7 +1109,10 @@ impl RelayStore for SqliteRelayStore {
         &self,
         owner: &KeyHash,
     ) -> Result<Vec<StorageBucketRecord>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn
             .prepare("SELECT record_json FROM storage_buckets WHERE owner = ?1")
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1046,7 +1133,10 @@ impl RelayStore for SqliteRelayStore {
         owner: &KeyHash,
         storage_id: &str,
     ) -> Result<Option<StorageBucketRecord>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let json: Option<String> = conn
             .query_row(
                 "SELECT record_json FROM storage_buckets WHERE owner = ?1 AND storage_id = ?2",
@@ -1064,7 +1154,10 @@ impl RelayStore for SqliteRelayStore {
         owner: &KeyHash,
         storage_id: &str,
     ) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let changed = conn
             .execute(
                 "DELETE FROM storage_buckets WHERE owner = ?1 AND storage_id = ?2",
@@ -1079,7 +1172,10 @@ impl RelayStore for SqliteRelayStore {
         alias_key: &str,
         requester_did: &DidJwk,
     ) -> Result<AliasDeleteOutcome, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let existing_did: Option<String> = conn
             .query_row(
                 "SELECT did FROM aliases WHERE alias_key = ?1",
@@ -1103,7 +1199,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let changed = conn
             .execute(
                 "INSERT OR IGNORE INTO oid4vp_nonces (nonce, expires_at) VALUES (?1, ?2)",
@@ -1119,7 +1218,10 @@ impl RelayStore for SqliteRelayStore {
         expires_at_ms: u64,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute(
             "DELETE FROM oid4vp_nonces WHERE nonce = ?1 AND expires_at <= ?2",
             params![nonce, now_ms as i64],
@@ -1139,7 +1241,10 @@ impl RelayStore for SqliteRelayStore {
         mut record: DeliveryThreadRecord,
         initial_message: Option<DeliveryThreadMessage>,
     ) -> Result<ThreadCreateOutcome, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tx = conn
             .transaction()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1193,7 +1298,10 @@ impl RelayStore for SqliteRelayStore {
         &self,
         thread_id: &str,
     ) -> Result<Option<DeliveryThreadRecord>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let json: Option<String> = conn
             .query_row(
                 "SELECT record_json FROM delivery_threads WHERE thread_id = ?1",
@@ -1212,7 +1320,10 @@ impl RelayStore for SqliteRelayStore {
         next_status: DeliveryThreadStatus,
         invite_bucket: Option<KeyHash>,
     ) -> Result<ThreadAppendOutcome, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tx = conn
             .transaction()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1299,7 +1410,10 @@ impl RelayStore for SqliteRelayStore {
         thread_id: &str,
         since_ms: u64,
     ) -> Result<Vec<DeliveryThreadMessage>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn
             .prepare(
                 "SELECT record_json FROM delivery_thread_messages
@@ -1324,7 +1438,10 @@ impl RelayStore for SqliteRelayStore {
         bucket: &KeyHash,
         status: Option<DeliveryThreadStatus>,
     ) -> Result<Vec<DeliveryThreadRecord>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let jsons: Vec<String> = if let Some(st) = status {
             let status_str = serde_json::to_string(&st)
                 .map_err(|e| StoreError::Internal(e.to_string()))?
@@ -1363,7 +1480,10 @@ impl RelayStore for SqliteRelayStore {
         &self,
         key_json_if_absent: &str,
     ) -> Result<String, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute(
             "INSERT OR IGNORE INTO sys_keys (name, value_json) VALUES ('receipt-signing-key', ?1)",
             params![key_json_if_absent],
@@ -1380,7 +1500,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn put_blob_bytes(&self, blob_id: &BlobId, data: Vec<u8>) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute(
             "INSERT INTO blob_data (blob_id, data) VALUES (?1, ?2)
              ON CONFLICT(blob_id) DO UPDATE SET data = excluded.data",
@@ -1391,7 +1514,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.query_row(
             "SELECT data FROM blob_data WHERE blob_id = ?1",
             params![blob_id.0.to_hex()],
@@ -1402,7 +1528,10 @@ impl RelayStore for SqliteRelayStore {
     }
 
     async fn purge_expired(&self, now_ms: u64) -> Result<PurgeStats, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tx = conn
             .transaction()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1611,7 +1740,10 @@ impl SqliteComplianceStore {
 
 impl ComplianceStore for SqliteComplianceStore {
     fn put_suspension(&self, rec: SuspensionRecord) {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = conn.execute(
             "INSERT INTO compliance_suspensions
                 (target_kind, target_id, reason_code, legal_basis, case_ref, appeal_url, takedown, dispute_hold, restore_after_ms, created_at, expires_at)
@@ -1648,7 +1780,10 @@ impl ComplianceStore for SqliteComplianceStore {
         id: &str,
         now_ms: u64,
     ) -> Option<SuspensionRecord> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let rec: Option<SuspensionRecord> = conn
             .query_row(
                 "SELECT reason_code, legal_basis, case_ref, appeal_url, takedown, dispute_hold, restore_after_ms, created_at, expires_at
@@ -1688,7 +1823,10 @@ impl ComplianceStore for SqliteComplianceStore {
     }
 
     fn delete_suspension(&self, kind: ComplianceTargetKind, id: &str) -> bool {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute(
             "DELETE FROM compliance_suspensions WHERE target_kind = ?1 AND target_id = ?2",
             params![kind_to_str(kind), id],
@@ -1698,7 +1836,10 @@ impl ComplianceStore for SqliteComplianceStore {
     }
 
     fn put_legal_hold(&self, rec: LegalHoldRecord) {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = conn.execute(
             "INSERT INTO compliance_legal_holds
                 (hold_id, target_kind, target_id, case_ref, created_at, expires_at)
@@ -1723,7 +1864,10 @@ impl ComplianceStore for SqliteComplianceStore {
         id: &str,
         now_ms: u64,
     ) -> Vec<LegalHoldRecord> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Ok(mut stmt) = conn.prepare(
             "SELECT hold_id, case_ref, created_at, expires_at
              FROM compliance_legal_holds
@@ -1747,7 +1891,10 @@ impl ComplianceStore for SqliteComplianceStore {
     }
 
     fn delete_legal_hold(&self, hold_id: &str) -> bool {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute(
             "DELETE FROM compliance_legal_holds WHERE hold_id = ?1",
             params![hold_id],
@@ -1757,7 +1904,10 @@ impl ComplianceStore for SqliteComplianceStore {
     }
 
     fn preserve_evidence(&self, rec: PreservedEvidenceRecord) {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = conn.execute(
             "INSERT INTO compliance_preserved_evidence
                 (preserve_id, target_kind, target_id, recipient_bucket, payload_json, preserved_at, expires_at)
@@ -1779,7 +1929,10 @@ impl ComplianceStore for SqliteComplianceStore {
         kind: ComplianceTargetKind,
         id: &str,
     ) -> Vec<PreservedEvidenceRecord> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Ok(mut stmt) = conn.prepare(
             "SELECT preserve_id, recipient_bucket, payload_json, preserved_at, expires_at
              FROM compliance_preserved_evidence
@@ -1805,7 +1958,10 @@ impl ComplianceStore for SqliteComplianceStore {
     }
 
     fn append_access_audit(&self, rec: AccessAuditRecord) {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = conn.execute(
             "INSERT INTO compliance_access_audit
                 (event_id, event_type, target_id, actor_bucket, occurred_at_ms, sealed_network_info, expires_at)
@@ -1830,7 +1986,10 @@ impl ComplianceStore for SqliteComplianceStore {
         to_ms: Option<u64>,
         limit: usize,
     ) -> Vec<AccessAuditRecord> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cap = limit.clamp(1, 1000) as i64;
         let Ok(mut stmt) = conn.prepare(
             "SELECT event_id, event_type, target_id, actor_bucket, occurred_at_ms, sealed_network_info, expires_at
@@ -1871,7 +2030,10 @@ impl ComplianceStore for SqliteComplianceStore {
     }
 
     fn purge_expired_access_audit(&self, now_ms: u64) -> usize {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute(
             "DELETE FROM compliance_access_audit
              WHERE expires_at <= ?1
@@ -1896,7 +2058,10 @@ impl ComplianceStore for SqliteComplianceStore {
         detail: Option<serde_json::Value>,
         occurred_at_ms: u64,
     ) -> AdminAuditEntry {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (seq, prev_hash): (u64, String) = conn
             .query_row(
                 "SELECT seq, entry_hash FROM compliance_admin_audit ORDER BY seq DESC LIMIT 1",
@@ -1942,7 +2107,10 @@ impl ComplianceStore for SqliteComplianceStore {
     }
 
     fn list_admin_audit(&self, limit: usize) -> Vec<AdminAuditEntry> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cap = limit.clamp(1, 1000) as i64;
         let Ok(mut stmt) = conn.prepare(
             "SELECT seq, action, actor, target_kind, target_id, case_ref, detail_json, occurred_at_ms, prev_hash, entry_hash
@@ -1994,7 +2162,10 @@ impl SqliteAuditJournal {
     }
 
     fn save(&self, ts: i64, payload: String) -> rusqlite::Result<()> {
-        let mut conn = self.0.lock().unwrap();
+        let mut conn = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO crypto_audit(ts,payload) VALUES(?,?)",
@@ -2020,7 +2191,10 @@ impl AuditJournal for SqliteAuditJournal {
     }
 
     fn read(&self, cutoff: u64) -> Result<Vec<CryptoAuditEvent>, String> {
-        let db = self.0.lock().unwrap();
+        let db = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = db
             .prepare("SELECT payload FROM crypto_audit WHERE ts >= ? ORDER BY id")
             .map_err(|e| e.to_string())?;

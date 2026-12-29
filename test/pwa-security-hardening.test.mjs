@@ -155,7 +155,7 @@ test('PWA static security invariants: strict CSP, zero inline styles, and servic
     let diskRel;
     if (pathname.startsWith('/app/protocol/')) {
       diskRel = `../${pathname.slice('/app/'.length).replace(/\.js$/, '.ts')}`;
-    } else if (pathname.startsWith('/lab/')) {
+    } else if (pathname.startsWith('/lab/') || pathname.startsWith('/app/')) {
       diskRel = `../site${pathname}`;
     } else if (pathname.startsWith('/spot/') && !pathname.startsWith('/spot/vendor/')) {
       diskRel = `../site${pathname}`;

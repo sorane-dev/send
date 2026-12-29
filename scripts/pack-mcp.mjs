@@ -17,7 +17,7 @@ const destination = resolve(process.argv[2] ?? join(root, 'artifacts'));
 mkdirSync(destination, { recursive: true });
 try {
   for (const folder of ['mcp', 'protocol']) mkdirSync(join(stage, folder));
-  for (const file of ['cli.js', 'server.js', 'profile-store.js']) {
+  for (const file of readdirSync(join(root, 'mcp')).filter((entry) => entry.endsWith('.js'))) {
     copyFileSync(join(root, 'mcp', file), join(stage, 'mcp', file));
   }
   for (const file of readdirSync(join(root, 'protocol')).filter((entry) => entry.endsWith('.js'))) {

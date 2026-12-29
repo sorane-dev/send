@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Organizer Roster UI controller for soraneSend Web PWA (Field-Ready Shelter Edition).
 
+import { downloadText } from '../app/shared-utils.js';
 import { base64UrlDecode, base64UrlEncode, sha256Hex } from '../app/protocol/cose-envelope.js';
 import { ackInboxEnvelopes, deliverEnvelopeToRelays } from '../app/protocol/delivery-client.js';
 import { DEFAULT_PUBLIC_RELAY_URL } from '../app/protocol/findability.js';
@@ -167,16 +168,6 @@ function entryLabel(entry) {
   const values = entry.general_values;
   const name = values.full_name || values.name || values.q_1;
   return typeof name === 'string' && name ? `${name}（${entry.entry_id}）` : entry.entry_id;
-}
-
-function downloadText(filename, content, mimeType) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide, getRelayApiBase, ensureManifest, openChatWithDid, onRecordsChanged = () => {} }) {

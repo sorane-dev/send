@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'sorane-send-lab-';
-const CACHE_NAME = `${CACHE_PREFIX}v37`;
+const CACHE_NAME = `${CACHE_PREFIX}v38`;
 const ASSETS = [
   './',
   './index.html',
@@ -7,7 +7,8 @@ const ASSETS = [
   './app.css',
   './app.js',
   './knowledge-pack-store.js',
-  './vault-store.js',
+  '../app/vault-store.js',
+  '../app/shared-utils.js',
   './pqc-ui.js',
   './roster-ui.js',
   '../app/site-entry.procedure.md',

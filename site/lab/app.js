@@ -1,6 +1,6 @@
 import { SPOT_RESPONSE_CONTENT_TYPE, SPOT_RESPONSE_CONTENT_TYPE_V2 } from '../app/protocol/spot-intake.js';
 import { ROSTER_EVENT_CONTENT_TYPE, ROSTER_RESTRICTED_CONTENT_TYPE, ROSTER_SNAPSHOT_MIME_TYPE } from '../app/protocol/roster.js';
-import { captureVault, commitVault, readVault, restoreVaultRecords, VAULT_CONFLICT } from './vault-store.js';
+import { captureVault, commitVault, readVault, restoreVaultRecords, VAULT_CONFLICT } from '../app/vault-store.js';
 import { initPqcUi } from './pqc-ui.js';
 import { initRosterUi } from './roster-ui.js';
 import { ONLINE_FORM_PAGE, parseOnlineFormFragment } from '../app/protocol/online-form-link.js';

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // soraneSend Web App — Simplified Encrypted Intake Forms & Evacuee Ledger
 
-import { base64UrlDecode } from './protocol/cose-envelope.js';
-import { ackInboxEnvelopes, buildChallengeHeaders } from './protocol/delivery-client.js';
+import { ackInboxEnvelopes } from './protocol/delivery-client.js';
 import {
   createSignedManifest,
   didJwkFromPublicJwk,
@@ -10,11 +9,9 @@ import {
   generateSigningKeyPair,
   keyHashFromDid,
 } from './protocol/delivery-envelope.js';
-import { assessAttachmentSafety, detectMagicFileType } from './protocol/file-safety.js';
 import {
   createPasskeyWithPrf,
   DEFAULT_PUBLIC_RELAY_URL,
-  evaluatePasskeyPrf,
   unlockVaultSession,
   wrapVaultWithPassphrase,
   wrapVaultWithPrfSecret,
@@ -41,9 +38,7 @@ import {
   generateShelterSituationReport,
   hasReceivedSupplyRound,
   isRosterAnyFileValue,
-  isRosterBlobFileValue,
   isRosterFileListValue,
-  isRosterFileValue,
   isRosterGroupValue,
   materializeRosterEntries,
   SAFETY_DISCLOSURE_ALLOW,
@@ -55,7 +50,6 @@ import {
   collectSpotRosterV2,
   createSignedSpotFormV2,
   createSpotInvitationV2,
-  downloadSpotAttachmentBlob,
   spotFormV2FromRoster,
   spotOrganizerCode,
   spotRowV2ToRosterCreatedEvent,
@@ -65,6 +59,28 @@ import {
   readResponseQrImage,
   startCameraQrScanner,
 } from '../spot/qr.js';
+import { createAttachmentManager } from './attachments.js';
+import {
+  buildProcedureMarkdownFromRows,
+  createFieldRowElement,
+  PRESETS,
+} from './create-form.js';
+import {
+  downloadBlobFile,
+  downloadText,
+  ensureManifestPublished,
+  entryPrimaryName,
+  formatValueForSummary,
+  getKindBadge,
+  getRelayApiBase,
+  getStatusOptions,
+  isApplicationRecord,
+  isEvacueeRecord,
+  parseLocalVault,
+  publishManifest,
+  unlockEnvelope,
+  validateRelayUrl,
+} from './shared-utils.js';
 import {
   captureVault,
   commitVault,
@@ -75,42 +91,6 @@ import {
 
 const $ = (id) => document.getElementById(id);
 
-const DEFAULT_FILE_ACCEPT = ['application/pdf', 'image/jpeg', 'image/png'];
-const MIME_SHORTCUTS = {
-  pdf: 'application/pdf',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  png: 'image/png',
-  webp: 'image/webp',
-  txt: 'text/plain',
-  csv: 'text/csv',
-  json: 'application/json',
-};
-
-const SHELTER_STATUS_OPTIONS = [
-  ['pending', '受付待ち'],
-  ['active', '入所中'],
-  ['temporarily_away', '一時外出'],
-  ['checked_out', '退所'],
-  ['removed', '取り消し済み'],
-];
-
-const APPLICATION_STATUS_OPTIONS = [
-  ['pending', '審査待ち'],
-  ['active', '確認済み'],
-  ['temporarily_away', '保留・差戻し'],
-  ['checked_out', '受理・完了'],
-  ['removed', '取り消し済み'],
-];
-
-const SURVEY_STATUS_OPTIONS = [
-  ['pending', '受付済み'],
-  ['active', '確認済み'],
-  ['temporarily_away', '保留'],
-  ['checked_out', '対応済み'],
-  ['removed', '取り消し済み'],
-];
-
 const EXPIRY_FORMAT = new Intl.DateTimeFormat('ja-JP', {
   year: 'numeric',
   month: 'numeric',
@@ -118,52 +98,6 @@ const EXPIRY_FORMAT = new Intl.DateTimeFormat('ja-JP', {
   hour: '2-digit',
   minute: '2-digit',
 });
-
-const PRESETS = {
-  shelter: {
-    idPrefix: 'shelter-evacuee-simple',
-    kindLabel: '避難所・被災者台帳',
-    defaultTitle: '第一小学校 避難所受付',
-    defaultOverview: '避難所の入所受付・安否確認・支援のための登録です。回答内容は受付担当の端末のみで復号されます。',
-    fields: [
-      { id: 'full_name', label: '氏名', type: 'text', required: true, dedup_key: true, input_hint: 'name' },
-      { id: 'kana', label: 'フリガナ', type: 'text', required: false },
-      { id: 'birth_date', label: '生年月日', type: 'date', required: false, dedup_key: true },
-      { id: 'pre_disaster_address', label: '被災前住所', type: 'text', required: false, dedup_key: true, input_help: '分かる範囲で記入してください' },
-      { id: 'shelter_type', label: '避難区分', type: 'select', required: true, options: ['避難所内', '車中泊', '在宅避難', '親戚宅', '福祉避難所'] },
-      { id: 'zone_or_room', label: '区画・班', type: 'text', required: false, input_help: '例: 体育館 A班' },
-      { id: 'household_id', label: '世帯 ID（任意）', type: 'text', required: false, input_help: '同じ ID を入力するとご家族をまとめて管理できます' },
-      { id: 'household_size', label: '世帯人数', type: 'number', required: false },
-      { id: 'consent_safety_disclosure', label: '安否照会への公開同意', type: 'select', required: true, options: ['公開可', '非公開', '支援措置（厳格非公開）'] },
-      { id: 'needs_assistance', label: '要配慮事項あり', type: 'boolean', required: false },
-      { id: 'assistance_notes', label: '配慮が必要なこと・アレルギー等（任意）', type: 'textarea', required: false },
-    ],
-  },
-  application: {
-    idPrefix: 'intake-application',
-    kindLabel: '申請・書類提出',
-    defaultTitle: 'オンライン申請・書類提出受付',
-    defaultOverview: '申請内容と必要書類を暗号化して提出できます。提出内容は審査担当の端末のみで復号されます。',
-    fields: [
-      { id: 'full_name', label: '氏名', type: 'text', required: true, input_hint: 'name' },
-      { id: 'affiliation', label: '所属・住所など', type: 'text', required: false },
-      { id: 'contact_info', label: '連絡先（電話またはメール）', type: 'text', required: true },
-      { id: 'application_details', label: '申請・届出の内容', type: 'textarea', required: true },
-      { id: 'attachment', label: '添付書類（PDF・写真など）', type: 'file', required: false, accept_hint: 'pdf, jpg, png' },
-    ],
-  },
-  survey: {
-    idPrefix: 'intake-survey',
-    kindLabel: 'かんたん受付',
-    defaultTitle: 'イベント参加受付・アンケート',
-    defaultOverview: '必要事項をご入力ください。回答内容は主催者の端末のみで復号されます。',
-    fields: [
-      { id: 'full_name', label: 'お名前', type: 'text', required: true, input_hint: 'name' },
-      { id: 'attendance', label: '参加区分', type: 'select', required: true, options: ['現地参加', 'オンライン参加', '資料のみ希望'] },
-      { id: 'comment', label: 'ご質問・連絡事項（任意）', type: 'textarea', required: false },
-    ],
-  },
-};
 
 const state = {
   identity: null,
@@ -195,7 +129,6 @@ let importedMarkdownSource = null;
 let cameraScanner = null;
 let toastTimer = null;
 let correctionEntryId = null;
-let activeDetailBlobUrls = new Set();
 const TIME_ONLY_FORMAT = new Intl.DateTimeFormat('ja-JP', {
   hour: '2-digit',
   minute: '2-digit',
@@ -289,34 +222,13 @@ function toast(message, kind = '') {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 4200);
 }
 
-function getRelayApiBase(relayUrl) {
-  const base = (relayUrl || DEFAULT_PUBLIC_RELAY_URL).replace(/\/+$/, '');
-  return base.endsWith('/api/delivery/v1') ? base : `${base}/api/delivery/v1`;
-}
-
-function validateRelayUrl(raw) {
-  let url;
-  try {
-    url = new URL(raw);
-  } catch {
-    throw new Error('リレー URL の形式が正しくありません。');
-  }
-  const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
-    throw new Error('リレー URL は https:// で指定してください。');
-  }
-  if (url.search || url.hash) throw new Error('リレー URL にクエリやフラグメントは含められません。');
-  return url;
-}
-
-function parseLocalVault(raw) {
-  try {
-    const env = JSON.parse(raw);
-    return env?.schema === 'sorane.send.wrapped-vault.v1' ? env : null;
-  } catch {
-    return null;
-  }
-}
+const {
+  revokeDetailBlobUrls,
+  buildAttachmentCard,
+} = createAttachmentManager({
+  getIdentity: () => state.identity,
+  toast,
+});
 
 function normalizeBackupMeta(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
@@ -370,115 +282,6 @@ function saveState({ reportError = true } = {}) {
     : Promise.reject(new Error('端末のロックを解除してから操作してください。'));
   if (reportError) write.catch((err) => toast(err.message, 'err'));
   return write;
-}
-
-async function unlockEnvelope(envelope, passphrase) {
-  if (envelope.kdf === 'pbkdf2-sha256') {
-    if (!passphrase) throw new Error('保護パスフレーズを入力してください。');
-    return unlockVaultSession(envelope, passphrase);
-  }
-  if (envelope.kdf !== 'webauthn-prf-hkdf-sha256') throw new Error('未対応の保護形式です。');
-  const res = await evaluatePasskeyPrf(envelope.credentialId);
-  try {
-    return await unlockVaultSession(envelope, res.prfSecret);
-  } finally {
-    res.prfSecret.fill(0);
-  }
-}
-
-async function publishManifest(identity) {
-  if (!identity?.signing?.privateJwk) throw new Error('署名鍵が読み込まれていません。');
-  const apiBase = getRelayApiBase(identity.relayUrl);
-  const headers = await buildChallengeHeaders(identity.signing.privateJwk, identity.signing.publicJwk, apiBase);
-  const res = await fetch(`${apiBase}/manifests/${identity.keyHash}`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json', ...headers },
-    body: JSON.stringify(identity.manifest),
-  });
-  if (!res.ok) throw new Error(`公開鍵の登録に失敗しました（HTTP ${res.status}）`);
-}
-
-async function fetchPublishedManifest(identity) {
-  const apiBase = getRelayApiBase(identity.relayUrl);
-  const res = await fetch(`${apiBase}/manifests/${identity.keyHash}`);
-  if (res.status === 404) return null;
-  if (!res.ok) return null;
-  try {
-    return await res.json();
-  } catch {
-    return null;
-  }
-}
-
-async function ensureManifestPublished(identity) {
-  const published = await fetchPublishedManifest(identity);
-  if (
-    published?.subject_did === identity.did
-    && Number(published?.seq) >= Number(identity.manifest?.seq || 1)
-  ) {
-    return;
-  }
-  await publishManifest(identity);
-}
-
-function isEvacueeRecord(rec) {
-  if (!rec) return false;
-  const tplId = rec.procedure?.template?.id || '';
-  return rec.roster?.template_kind === 'evacuee'
-    || tplId === 'shelter-evacuee-bcp-v1'
-    || tplId.startsWith('shelter-evacuee-simple')
-    || tplId === 'sample-shelter-registration';
-}
-
-function isApplicationRecord(rec) {
-  if (!rec || isEvacueeRecord(rec)) return false;
-  const tplId = rec.procedure?.template?.id || '';
-  return tplId.startsWith('intake-application')
-    || tplId.includes('risai')
-    || tplId.includes('onboarding')
-    || tplId.includes('screening')
-    || Boolean(rec.roster?.fields?.some((f) => f.type === 'file'));
-}
-
-function getStatusOptions(rec) {
-  if (isEvacueeRecord(rec)) return SHELTER_STATUS_OPTIONS;
-  if (isApplicationRecord(rec)) return APPLICATION_STATUS_OPTIONS;
-  return SURVEY_STATUS_OPTIONS;
-}
-
-function getKindBadge(rec) {
-  if (isEvacueeRecord(rec)) return { text: '避難所・被災者台帳', cls: 'pill pill-shelter' };
-  if (isApplicationRecord(rec)) return { text: '申請・書類提出', cls: 'pill' };
-  return { text: '受付・アンケート', cls: 'pill' };
-}
-
-function entryPrimaryName(entry) {
-  const vals = entry.general_values || {};
-  const first = vals.full_name || vals.name || vals.q_1 || Object.values(vals).find((v) => typeof v === 'string' && v.trim());
-  return typeof first === 'string' && first.trim() ? first.trim() : entry.entry_id;
-}
-
-function formatValueForSummary(val) {
-  if (val === undefined || val === null || val === '') return '';
-  if (typeof val === 'boolean') return val ? 'はい' : 'いいえ';
-  if (isRosterFileListValue(val)) return `📎 ${val.length} 件のファイル`;
-  if (isRosterAnyFileValue(val)) return `📎 ${val.name || '添付ファイル'}`;
-  if (isRosterGroupValue(val)) return `${val.length} 件`;
-  if (Array.isArray(val)) return val.join(', ');
-  return String(val);
-}
-
-function downloadBlobFile(filename, blob) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function downloadText(filename, content, mimeType) {
-  downloadBlobFile(filename, new Blob([content], { type: mimeType }));
 }
 
 async function copyToClipboard(text, okMessage = 'コピーしました') {
@@ -929,12 +732,6 @@ function renderHome() {
 // Screen B: Create New Intake
 // ============================================================================
 
-function parseAcceptList(raw) {
-  const tokens = String(raw || '').split(/[、,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
-  if (!tokens.length) return [...DEFAULT_FILE_ACCEPT];
-  return [...new Set(tokens.map((t) => MIME_SHORTCUTS[t] || t))];
-}
-
 function updateCreateFieldCount() {
   const count = $('create-fields-list')?.children.length || 0;
   $('create-field-count').textContent = String(count);
@@ -942,78 +739,11 @@ function updateCreateFieldCount() {
 
 function addCreateFieldRow(initial = {}) {
   const list = $('create-fields-list');
-  const row = document.createElement('div');
-  row.className = 'builder-field-row';
-  row.dataset.fieldId = initial.id || '';
-  if (initial.dedup_key) row.dataset.dedupKey = 'true';
-  if (initial.input_hint) row.dataset.inputHint = initial.input_hint;
-
-  const labelInput = document.createElement('input');
-  labelInput.type = 'text';
-  labelInput.placeholder = '項目名（例: 氏名）';
-  labelInput.value = initial.label || '';
-  labelInput.maxLength = 64;
-  labelInput.required = true;
-
-  const typeSel = document.createElement('select');
-  typeSel.setAttribute('aria-label', '回答形式');
-  for (const [val, txt] of [
-    ['text', '1行テキスト'],
-    ['textarea', '複数行テキスト'],
-    ['select', '選択式'],
-    ['date', '日付'],
-    ['number', '数値'],
-    ['boolean', 'はい / いいえ'],
-    ['file', '📎 ファイル添付'],
-  ]) {
-    const opt = document.createElement('option');
-    opt.value = val;
-    opt.textContent = txt;
-    typeSel.append(opt);
-  }
-  typeSel.value = initial.type || 'text';
-
-  const extraInput = document.createElement('input');
-  extraInput.type = 'text';
-  const syncPlaceholder = () => {
-    extraInput.placeholder = typeSel.value === 'select'
-      ? '選択肢（カンマ区切り）'
-      : typeSel.value === 'file'
-        ? '形式（例: pdf, jpg, png）'
-        : '入力の補足（任意）';
-  };
-  syncPlaceholder();
-  extraInput.value = initial.type === 'select'
-    ? (initial.options || []).join(', ')
-    : initial.type === 'file'
-      ? (initial.accept_hint || '')
-      : (initial.input_help || '');
-  typeSel.addEventListener('change', syncPlaceholder);
-
-  const reqLabel = document.createElement('label');
-  reqLabel.className = 'check-row';
-  const reqCb = document.createElement('input');
-  reqCb.type = 'checkbox';
-  reqCb.checked = initial.required !== false;
-  const reqSpan = document.createElement('span');
-  reqSpan.textContent = '必須';
-  reqLabel.append(reqCb, reqSpan);
-
-  const delBtn = document.createElement('button');
-  delBtn.type = 'button';
-  delBtn.className = 'btn small-btn';
-  delBtn.textContent = '削除';
-  delBtn.addEventListener('click', () => {
-    if (list.children.length <= 1) {
-      toast('入力項目は 1 つ以上必要です', 'err');
-      return;
-    }
-    row.remove();
-    updateCreateFieldCount();
+  const row = createFieldRowElement(initial, {
+    list,
+    onRemoved: updateCreateFieldCount,
+    onValidationError: (msg) => toast(msg, 'err'),
   });
-
-  row._refs = { labelInput, typeSel, extraInput, reqCb };
-  row.append(labelInput, typeSel, extraInput, reqLabel, delBtn);
   list.append(row);
   updateCreateFieldCount();
 }
@@ -1040,66 +770,14 @@ function renderCreateView() {
   applyPreset(selectedPreset);
 }
 
-function yamlQuote(v) {
-  return JSON.stringify(String(v ?? '').replace(/[\r\n]+/g, ' ').trim());
-}
-
 function buildProcedureMarkdownFromCreateForm() {
   if (importedMarkdownSource) return importedMarkdownSource;
-  const title = $('create-title').value.trim();
-  if (!title) throw new Error('受付・台帳の名前を入力してください。');
-  const overview = $('create-overview').value.trim();
-  const rows = [...$('create-fields-list').children];
-  if (!rows.length) throw new Error('入力項目を 1 つ以上設定してください。');
-
-  const preset = PRESETS[selectedPreset] || PRESETS.survey;
-  const tplId = `${preset.idPrefix}-${Date.now().toString(36)}`;
-  const lines = [
-    '---',
-    'schema: sorane.procedure.template.v1',
-    `id: ${tplId}`,
-    'version: "1.0.0"',
-    `title: ${yamlQuote(title)}`,
-  ];
-  if (overview) {
-    lines.push('applicant_guide:');
-    lines.push(`  overview: ${yamlQuote(overview)}`);
-  }
-  lines.push('intake_fields:');
-  const usedIds = new Set();
-  rows.forEach((row, index) => {
-    const { labelInput, typeSel, extraInput, reqCb } = row._refs;
-    const label = labelInput.value.trim();
-    if (!label) throw new Error(`項目 ${index + 1} の名前を入力してください。`);
-    const type = typeSel.value;
-    let fieldId = (row.dataset.fieldId || '').trim() || `q_${index + 1}`;
-    while (usedIds.has(fieldId)) fieldId = `q_${index + 1}_${usedIds.size}`;
-    usedIds.add(fieldId);
-
-    lines.push(`  - id: ${fieldId}`);
-    lines.push(`    label: ${yamlQuote(label)}`);
-    lines.push(`    type: ${type}`);
-    lines.push(`    required: ${reqCb.checked ? 'true' : 'false'}`);
-    if (row.dataset.dedupKey === 'true') lines.push('    dedup_key: true');
-    if (row.dataset.inputHint) lines.push(`    input_hint: ${row.dataset.inputHint}`);
-    if (type === 'select') {
-      const options = extraInput.value.split(/[、,]/).map((s) => s.trim()).filter(Boolean);
-      if (options.length < 2) throw new Error(`選択式項目「${label}」には選択肢を 2 つ以上カンマ区切りで入力してください。`);
-      lines.push('    options:');
-      for (const opt of options) lines.push(`      - ${yamlQuote(opt)}`);
-    } else if (type === 'file') {
-      const accept = parseAcceptList(extraInput.value);
-      lines.push('    accept:');
-      for (const mime of accept) lines.push(`      - ${yamlQuote(mime)}`);
-      lines.push('    storage_mode: blob');
-      lines.push('    max_file_bytes: 5242880');
-      lines.push('    max_files: 3');
-    } else if (extraInput.value.trim()) {
-      lines.push(`    input_help: ${yamlQuote(extraInput.value.trim())}`);
-    }
+  return buildProcedureMarkdownFromRows({
+    title: $('create-title').value.trim(),
+    overview: $('create-overview').value.trim(),
+    rows: [...$('create-fields-list').children],
+    selectedPreset,
   });
-  lines.push('---', '', `## ${title}`, '', overview || '必要事項を入力して送信してください。', '');
-  return lines.join('\n');
 }
 
 async function handleCreateSubmit(event) {
@@ -1748,225 +1426,6 @@ async function showEvacueePass(rec, entry) {
   setPassPrintSize(selectedPassPrintSize);
   drawQrCode($('evac-pass-qr'), token);
   $('modal-evac-pass').showModal();
-}
-
-function revokeDetailBlobUrls() {
-  for (const url of activeDetailBlobUrls) {
-    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
-  }
-  activeDetailBlobUrls.clear();
-}
-
-async function sha256Hex(bytes) {
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function formatFileSize(size) {
-  if (!Number.isFinite(size) || size < 0) return '';
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function detectWebpMagic(bytes) {
-  if (!bytes || bytes.byteLength < 12) return false;
-  return bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
-    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
-}
-
-function isDeclaredPreviewableMime(mime) {
-  const clean = String(mime || '').split(';')[0].trim().toLowerCase();
-  return clean === 'image/png'
-    || clean === 'image/jpeg'
-    || clean === 'image/gif'
-    || clean === 'image/webp'
-    || clean === 'application/pdf';
-}
-
-function getSafePreviewKind(bytes, fileVal, safety) {
-  if (safety?.risk !== 'safe') return { kind: 'none', mime: 'application/octet-stream' };
-  const head = bytes.subarray(0, Math.min(bytes.byteLength, 512));
-  const magic = detectMagicFileType(head);
-  const declared = String(fileVal.mime_type || '').split(';')[0].trim().toLowerCase();
-  if (magic === 'image/png' || magic === 'image/jpeg' || magic === 'image/gif') {
-    return { kind: 'image', mime: magic };
-  }
-  if (declared === 'image/webp' && detectWebpMagic(head)) {
-    return { kind: 'image', mime: 'image/webp' };
-  }
-  if (magic === 'application/pdf' && declared === 'application/pdf') {
-    return { kind: 'pdf', mime: 'application/pdf' };
-  }
-  return { kind: 'none', mime: 'application/octet-stream' };
-}
-
-async function resolveRosterAttachment(fileVal) {
-  if (isRosterBlobFileValue(fileVal)) {
-    const relays = state.identity.manifest?.relays?.length
-      ? state.identity.manifest.relays
-      : [{ priority: 1, url: getRelayApiBase(state.identity.relayUrl), provider: 'cloudflare' }];
-    const downloaded = await downloadSpotAttachmentBlob(relays, fileVal, {
-      rootPrivateJwk: state.identity.signing.privateJwk,
-      rootPublicJwk: state.identity.signing.publicJwk,
-    });
-    if (downloaded.safety?.risk === 'high') {
-      throw new Error(`高リスクファイルのため表示・保存をブロックしました (${downloaded.safety.reasons.join(', ')})`);
-    }
-    return {
-      bytes: downloaded.bytes,
-      safety: downloaded.safety,
-      preview: getSafePreviewKind(downloaded.bytes, fileVal, downloaded.safety),
-    };
-  }
-  if (isRosterFileValue(fileVal)) {
-    const bytes = base64UrlDecode(fileVal.data_b64u);
-    const actualHash = await sha256Hex(bytes);
-    if (actualHash !== fileVal.sha256) {
-      throw new Error('ファイルの整合性（SHA-256）検証に失敗しました');
-    }
-    const safety = assessAttachmentSafety({
-      filename: fileVal.name,
-      declaredMimeType: fileVal.mime_type,
-      headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
-    });
-    if (safety.risk === 'high') {
-      throw new Error(`高リスクファイルのため表示・保存をブロックしました (${safety.reasons.join(', ')})`);
-    }
-    return {
-      bytes,
-      safety,
-      preview: getSafePreviewKind(bytes, fileVal, safety),
-    };
-  }
-  throw new Error('未対応の添付ファイル形式です');
-}
-
-function buildAttachmentCard(fileVal) {
-  const card = document.createElement('div');
-  card.className = 'attachment-card';
-
-  const head = document.createElement('div');
-  head.className = 'attachment-card-head';
-
-  const meta = document.createElement('div');
-  meta.className = 'attachment-meta';
-  const nameEl = document.createElement('span');
-  nameEl.textContent = `📎 ${fileVal.name || '添付ファイル'}`;
-  meta.append(nameEl);
-  if (fileVal.size) {
-    const sizeEl = document.createElement('span');
-    sizeEl.className = 'small muted';
-    sizeEl.textContent = formatFileSize(fileVal.size);
-    meta.append(sizeEl);
-  }
-  if (fileVal.mime_type) {
-    const mimeEl = document.createElement('span');
-    mimeEl.className = 'attachment-mime-badge';
-    mimeEl.textContent = fileVal.mime_type;
-    meta.append(mimeEl);
-  }
-
-  const actions = document.createElement('div');
-  actions.className = 'btn-row';
-
-  const previewBox = document.createElement('div');
-  previewBox.className = 'attachment-preview-box hidden';
-
-  let cached = null;
-  const ensureResolved = async () => {
-    if (!cached) cached = await resolveRosterAttachment(fileVal);
-    return cached;
-  };
-
-  if (isDeclaredPreviewableMime(fileVal.mime_type)) {
-    const previewBtn = document.createElement('button');
-    previewBtn.type = 'button';
-    previewBtn.className = 'btn small-btn';
-    previewBtn.textContent = 'プレビューを表示';
-    previewBtn.addEventListener('click', async () => {
-      if (!previewBox.classList.contains('hidden')) {
-        previewBox.classList.add('hidden');
-        previewBtn.textContent = 'プレビューを表示';
-        return;
-      }
-      previewBtn.disabled = true;
-      previewBtn.textContent = '復号・検証中...';
-      try {
-        const resolved = await ensureResolved();
-        previewBox.replaceChildren();
-        if (resolved.preview.kind === 'image') {
-          const url = URL.createObjectURL(new Blob([resolved.bytes], { type: resolved.preview.mime }));
-          activeDetailBlobUrls.add(url);
-          const img = document.createElement('img');
-          img.className = 'attachment-preview-img';
-          img.src = url;
-          img.alt = resolved.safety.sanitizedFilename || '添付画像プレビュー';
-          previewBox.append(img);
-        } else if (resolved.preview.kind === 'pdf') {
-          const url = URL.createObjectURL(new Blob([resolved.bytes], { type: 'application/pdf' }));
-          activeDetailBlobUrls.add(url);
-          const frame = document.createElement('iframe');
-          frame.className = 'attachment-pdf-frame';
-          frame.src = url;
-          frame.title = resolved.safety.sanitizedFilename || '添付 PDF プレビュー';
-          const openRow = document.createElement('div');
-          openRow.className = 'btn-row';
-          const openLink = document.createElement('a');
-          openLink.className = 'btn small-btn';
-          openLink.href = url;
-          openLink.target = '_blank';
-          openLink.rel = 'noopener';
-          openLink.textContent = '別タブで開く ↗';
-          openRow.append(openLink);
-          previewBox.append(frame, openRow);
-        } else {
-          const msg = document.createElement('p');
-          msg.className = 'attachment-error';
-          msg.textContent = 'このファイルは安全上の理由によりインラインプレビューできません。「復号して保存」をご利用ください。';
-          previewBox.append(msg);
-        }
-        previewBox.classList.remove('hidden');
-        previewBtn.textContent = 'プレビューを隠す';
-      } catch (err) {
-        previewBox.replaceChildren();
-        const msg = document.createElement('p');
-        msg.className = 'attachment-error';
-        msg.textContent = err.message || 'プレビューを読み込めませんでした';
-        previewBox.append(msg);
-        previewBox.classList.remove('hidden');
-        previewBtn.textContent = 'プレビューを表示';
-      } finally {
-        previewBtn.disabled = false;
-      }
-    });
-    actions.append(previewBtn);
-  }
-
-  const saveBtn = document.createElement('button');
-  saveBtn.type = 'button';
-  saveBtn.className = 'btn small-btn';
-  saveBtn.textContent = '復号して保存';
-  saveBtn.addEventListener('click', async () => {
-    saveBtn.disabled = true;
-    try {
-      const resolved = await ensureResolved();
-      downloadBlobFile(
-        resolved.safety.sanitizedFilename || fileVal.name || 'attachment',
-        new Blob([resolved.bytes], { type: 'application/octet-stream' }),
-      );
-      toast(`「${resolved.safety.sanitizedFilename || fileVal.name}」を復号・検証して保存しました`, 'ok');
-    } catch (err) {
-      toast(err.message || '添付ファイルを取得できませんでした', 'err');
-    } finally {
-      saveBtn.disabled = false;
-    }
-  });
-  actions.append(saveBtn);
-
-  head.append(meta, actions);
-  card.append(head, previewBox);
-  return card;
 }
 
 function buildReviewIndex(rec, entries) {
