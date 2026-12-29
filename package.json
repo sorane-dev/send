@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "check:site": "node scripts/check-site.mjs",
     "check:worker": "wrangler types worker-configuration.d.ts --env-interface CloudflareEnv && tsc -p worker/tsconfig.json",
     "test": "npm run build:site && node --test test/*.test.mjs",
     "test:procedure-browser": "npm run build:site && node --test test/browser/procedure-intake.mjs",

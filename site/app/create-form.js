@@ -120,7 +120,7 @@ export function createFieldRowElement(initial = {}, { list, onRemoved, onValidat
     onRemoved();
   });
 
-  row._refs = { labelInput, typeSel, extraInput, reqCb };
+  /** @type {any} */ (row)._refs = { labelInput, typeSel, extraInput, reqCb };
   row.append(labelInput, typeSel, extraInput, reqLabel, delBtn);
   return row;
 }

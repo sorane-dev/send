@@ -328,5 +328,179 @@
         }
       }
     }
+  },
+  {
+    "date": "2026-12-29",
+    "commit": "7535bac",
+    "code": {
+      "implementationLines": 160045,
+      "testLines": 78066,
+      "implementationFiles": 315,
+      "testFiles": 124,
+      "byLanguage": {
+        "go": {
+          "implementationLines": 10356,
+          "testLines": 8437
+        },
+        "javascript": {
+          "implementationLines": 27916,
+          "testLines": 39928
+        },
+        "kotlin": {
+          "implementationLines": 11895,
+          "testLines": 1771
+        },
+        "lean": {
+          "implementationLines": 4859,
+          "testLines": 0
+        },
+        "rust": {
+          "implementationLines": 40357,
+          "testLines": 26032
+        },
+        "swift": {
+          "implementationLines": 10890,
+          "testLines": 1898
+        },
+        "typescript": {
+          "implementationLines": 53772,
+          "testLines": 0
+        }
+      }
+    },
+    "dependencies": {
+      "npm": {
+        "runtime": 9,
+        "dev": 5
+      },
+      "rust": {
+        "runtime": 38,
+        "build": 0,
+        "dev": 3
+      },
+      "go": {
+        "runtime": 0
+      },
+      "sourceLines": {
+        "npmRuntime": 152351,
+        "rustRuntime": 2688138,
+        "total": 2840489
+      },
+      "sourcePackages": {
+        "npmRuntime": 30,
+        "rustRuntime": 286
+      },
+      "names": {
+        "npmRuntime": [
+          "@digitalbazaar/bbs-2023-cryptosuite",
+          "@digitalbazaar/bls12-381-multikey",
+          "@digitalbazaar/credentials-context",
+          "@digitalbazaar/data-integrity",
+          "@digitalbazaar/data-integrity-context",
+          "@digitalbazaar/multikey-context",
+          "jsonld-signatures",
+          "jsqr",
+          "qrcode-generator"
+        ],
+        "npmDev": [
+          "@types/node",
+          "fake-indexeddb",
+          "playwright-core",
+          "typescript",
+          "wrangler"
+        ],
+        "rustRuntime": [
+          "aes-gcm",
+          "async-trait",
+          "axum",
+          "base64ct",
+          "camellia",
+          "chacha20poly1305",
+          "ciborium",
+          "flate2",
+          "fn-dsa",
+          "futures-util",
+          "getrandom",
+          "hex",
+          "hkdf",
+          "hmac",
+          "log",
+          "ml-dsa",
+          "ml-kem",
+          "p256",
+          "passauf",
+          "reqwest",
+          "ring",
+          "rusqlite",
+          "rustls",
+          "rustls-pki-types",
+          "serde",
+          "serde_json",
+          "sha2",
+          "sha3",
+          "slh-dsa",
+          "thiserror",
+          "tokio",
+          "tokio-rustls",
+          "unicode-normalization",
+          "uniffi",
+          "url",
+          "webpki-roots",
+          "x25519-dalek",
+          "zeroize"
+        ],
+        "rustBuild": [],
+        "rustDev": [
+          "axum",
+          "http-body-util",
+          "tower"
+        ],
+        "goRuntime": []
+      }
+    },
+    "coverage": {
+      "rust": {
+        "lines": {
+          "covered": 32786,
+          "count": 38892,
+          "percent": 84.30011313380645
+        },
+        "regions": {
+          "covered": 34550,
+          "count": 42025,
+          "percent": 82.21296847114813
+        },
+        "functions": {
+          "covered": 2516,
+          "count": 3731,
+          "percent": 67.43500402036987
+        }
+      },
+      "typescript": {
+        "files": 128,
+        "lines": {
+          "covered": 52133,
+          "count": 61546,
+          "percent": 84.70574854580313
+        },
+        "branches": {
+          "covered": 13426,
+          "count": 17754,
+          "percent": 75.62239495324997
+        },
+        "functions": {
+          "covered": 2885,
+          "count": 3521,
+          "percent": 81.93694973019029
+        }
+      },
+      "go": {
+        "statements": {
+          "covered": 3882,
+          "count": 4818,
+          "percent": 80.57285180572852
+        }
+      }
+    }
   }
 ]

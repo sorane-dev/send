@@ -126,7 +126,7 @@ async function compressImageToLimit(file, acceptList, maxBytes) {
   }
 }
 
-export function renderFieldControl(field, isV2, { prefix = 'answer-', value, explicitBoolean = false, deferIdClaim = false } = {}) {
+export function renderFieldControl(field, isV2, { prefix = 'answer-', value = undefined, explicitBoolean = false, deferIdClaim = false } = {}) {
   const type = isV2 ? field.type : 'textarea';
   const row = document.createElement('div');
   row.dataset.fieldId = field.id;
@@ -257,10 +257,11 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
     fileListEl.className = 'file-selection-list';
 
     const syncFileList = (items) => {
+      const fileInput = /** @type {any} */ (input);
       if (maxFiles > 1) {
-        input._fileValue = items.length ? [...items] : undefined;
+        fileInput._fileValue = items.length ? [...items] : undefined;
       } else {
-        input._fileValue = items[0];
+        fileInput._fileValue = items[0];
       }
       input.required = !!field.required && items.length === 0;
       if (typeof fileListEl.replaceChildren === 'function') fileListEl.replaceChildren();
@@ -304,7 +305,7 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
       if (maxFiles === 1) {
         currentItems.length = 0;
       }
-      input._fileNotReady = true;
+      /** @type {any} */ (input)._fileNotReady = true;
       let addedCount = 0;
       let lastNote = '';
 
@@ -385,7 +386,7 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
         }
       }
 
-      input._fileNotReady = false;
+      /** @type {any} */ (input)._fileNotReady = false;
       syncFileList(currentItems);
       if (maxFiles > 1) input.value = '';
       else if (addedCount === 0) input.value = '';

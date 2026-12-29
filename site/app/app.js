@@ -70,6 +70,7 @@ import {
   downloadText,
   ensureManifestPublished,
   entryPrimaryName,
+  fetchPublishedManifest,
   formatValueForSummary,
   getKindBadge,
   getRelayApiBase,
@@ -89,7 +90,10 @@ import {
   VAULT_CONFLICT,
 } from './vault-store.js';
 
+/** @type {(id: string) => any} */
 const $ = (id) => document.getElementById(id);
+/** @type {(sel: string) => NodeListOf<HTMLElement>} */
+const $$ = (sel) => document.querySelectorAll(sel);
 
 const EXPIRY_FORMAT = new Intl.DateTimeFormat('ja-JP', {
   year: 'numeric',
@@ -755,7 +759,7 @@ function applyPreset(presetKey) {
   $('create-import-md').value = '';
   $('create-error').classList.add('hidden');
 
-  for (const btn of document.querySelectorAll('[data-select-preset]')) {
+  for (const btn of $$('[data-select-preset]')) {
     btn.setAttribute('aria-pressed', btn.dataset.selectPreset === selectedPreset ? 'true' : 'false');
   }
   const preset = PRESETS[selectedPreset];
@@ -1096,7 +1100,7 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
   const scanSupplyBar = $('ws-scan-supply-bar');
   if (scanSupplyBar) scanSupplyBar.classList.toggle('hidden', !isEvacuee);
   if (isEvacuee) {
-    for (const btn of document.querySelectorAll('[data-supply-preset]')) {
+    for (const btn of $$('[data-supply-preset]')) {
       btn.setAttribute('aria-pressed', btn.dataset.supplyPreset === roundLabel ? 'true' : 'false');
     }
     const receivedCount = entries.filter((e) => e.status !== 'removed' && hasReceivedSupplyRound(e, roundId)).length;
@@ -1389,7 +1393,7 @@ async function recordSupplyCheckin(rec, entry, allEntries, roundId) {
 function setPassPrintSize(size) {
   const valid = size === 'thermal-80' || size === 'thermal-58' ? size : 'a4';
   selectedPassPrintSize = valid;
-  for (const btn of document.querySelectorAll('[data-pass-print-size]')) {
+  for (const btn of $$('[data-pass-print-size]')) {
     btn.setAttribute('aria-pressed', btn.dataset.passPrintSize === valid ? 'true' : 'false');
   }
   const sheet = document.querySelector('#modal-evac-pass .evac-pass-sheet');
@@ -2064,7 +2068,7 @@ function bindEvents() {
   });
   $('btn-home-sync-all').addEventListener('click', syncAllRecords);
 
-  for (const btn of document.querySelectorAll('[data-start-preset]')) {
+  for (const btn of $$('[data-start-preset]')) {
     btn.addEventListener('click', () => {
       selectedPreset = btn.dataset.startPreset;
       showView('create');
@@ -2074,7 +2078,7 @@ function bindEvents() {
   // Create Screen
   $('btn-create-cancel').addEventListener('click', () => showView('home'));
   $('btn-create-back').addEventListener('click', () => showView('home'));
-  for (const btn of document.querySelectorAll('[data-select-preset]')) {
+  for (const btn of $$('[data-select-preset]')) {
     btn.addEventListener('click', () => applyPreset(btn.dataset.selectPreset));
   }
   $('btn-create-add-field').addEventListener('click', () => addCreateFieldRow({ label: '', type: 'text', required: false }));
@@ -2146,7 +2150,7 @@ function bindEvents() {
   $('ws-filter-search').addEventListener('input', () => renderWorkspace());
   $('ws-filter-status').addEventListener('change', () => renderWorkspace());
   $('ws-supply-round').addEventListener('input', () => renderWorkspace());
-  for (const presetBtn of document.querySelectorAll('[data-supply-preset]')) {
+  for (const presetBtn of $$('[data-supply-preset]')) {
     presetBtn.addEventListener('click', () => setSupplyRoundLabel(presetBtn.dataset.supplyPreset));
   }
   $('btn-ws-go-supply-scan').addEventListener('click', () => {
@@ -2206,11 +2210,11 @@ function bindEvents() {
   });
 
   // Modals
-  for (const closeBtn of document.querySelectorAll('[data-close]')) {
+  for (const closeBtn of $$('[data-close]')) {
     closeBtn.addEventListener('click', () => $(closeBtn.dataset.close)?.close());
   }
   $('modal-entry-detail').addEventListener('close', revokeDetailBlobUrls);
-  for (const sizeBtn of document.querySelectorAll('[data-pass-print-size]')) {
+  for (const sizeBtn of $$('[data-pass-print-size]')) {
     sizeBtn.addEventListener('click', () => setPassPrintSize(sizeBtn.dataset.passPrintSize));
   }
   $('btn-evac-pass-print').addEventListener('click', () => triggerPrint(['printing-pass', `printing-pass-${selectedPassPrintSize}`]));

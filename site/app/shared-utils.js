@@ -27,6 +27,7 @@ export const MIME_SHORTCUTS = {
   json: 'application/json',
 };
 
+/** @type {Array<[string, string]>} */
 export const SHELTER_STATUS_OPTIONS = [
   ['pending', '受付待ち'],
   ['active', '入所中'],
@@ -35,6 +36,7 @@ export const SHELTER_STATUS_OPTIONS = [
   ['removed', '取り消し済み'],
 ];
 
+/** @type {Array<[string, string]>} */
 export const APPLICATION_STATUS_OPTIONS = [
   ['pending', '審査待ち'],
   ['active', '確認済み'],
@@ -43,6 +45,7 @@ export const APPLICATION_STATUS_OPTIONS = [
   ['removed', '取り消し済み'],
 ];
 
+/** @type {Array<[string, string]>} */
 export const SURVEY_STATUS_OPTIONS = [
   ['pending', '受付済み'],
   ['active', '確認済み'],

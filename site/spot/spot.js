@@ -19,6 +19,7 @@ import {
   renderFieldControl, renderV2Options, syncFieldVisibility,
 } from './form-view.js';
 
+/** @type {(id: string) => any} */
 const element = (id) => document.getElementById(id);
 const status = element('status');
 const invitationPanel = element('invitation-panel');

@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'sorane-send-lab-';
-const CACHE_NAME = `${CACHE_PREFIX}v38`;
+const CACHE_NAME = `${CACHE_PREFIX}v39`;
 const ASSETS = [
   './',
   './index.html',

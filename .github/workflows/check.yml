@@ -1,6 +1,13 @@
 name: Relay checks
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions: {}
 
@@ -19,6 +26,7 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run bom:check
+      - run: npm run check:site
       - run: npm run test:coverage
       - run: npm run test:e2e
       - run: npx playwright-core install --with-deps --only-shell chromium
