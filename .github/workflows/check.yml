@@ -27,6 +27,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run bom:check
       - run: npm run check:site
+      - run: npm run release:check
       - run: npm run test:coverage
       - run: npm run test:e2e
       - run: npx playwright-core install --with-deps --only-shell chromium

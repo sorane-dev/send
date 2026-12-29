@@ -146,10 +146,19 @@ optional profiles independently:
   Rust with a simulated S3 service. Android and Swift SDK tests, the Android
   debug build, the iOS Simulator build, and the Web bucket selection screen
   were checked.
+- Automated operational drills (`npm run ops:drill`) verify 32-way parallel
+  PQC delivery/inbox/ACK load, `KeySuccessionCert` rotation with `seq` rollback
+  rejection and Profile E `seq++` instant revocation, SQLite WAL crash/restart
+  recovery, and constant-memory streaming chunked-AEAD multipart transfer (32
+  MiB default on a file-backed S3 simulator, with `--s3-endpoint`/`--s3-bucket`
+  flags for live 5 GB / 10 GB runs). Cross-stack version and release-artifact
+  alignment is enforced by `npm run release:check` (see
+  [`CHANGELOG.md`](CHANGELOG.md) and
+  [Production Readiness & Operational Runbook](docs/operations/production-readiness.md)).
 - Production readiness still requires independent security review,
   physical-device transfer testing, 5 GB and 10 GB transfers against each
-  intended S3 provider, and operational validation of concurrent load,
-  failure recovery, and credential rotation.
+  intended S3 provider, and sustained staging-cluster validation of concurrent
+  load, failure recovery, and credential rotation.
 
 ## Project metrics
 

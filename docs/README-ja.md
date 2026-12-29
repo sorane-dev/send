@@ -78,7 +78,8 @@ soraneSend は、自己検証可能な `did:jwk` と署名付き `EndpointManife
 - Lean 4 により **17 モジュール**で主要プロトコル不変条件（アルゴリズム選択・HNDL 排他性・宛先バインド・ディレクトリー非干渉・BCP 生存性・並行インターリーブ＆分割フェーズ TOCTOU 解析・Dolev-Yao 攻撃者耐性・時刻付きスレッド Lattice・任意位置チャンク AEAD 順序検証・OID4VP 認可・Profile E 委任/MCP HTTP/A2A と監査チェーン・利用者別 S3・`SocialGraph.lean` の 25 定理・`KvsStateless.lean` の 5 クラウド KVS/Claim Check/TEE 結合・`CryptoAgility.lean` の CNSA 2.0/Fire Drill/Vault 再暗号化・`Roster.lean` の列隔離/CRDT/HITL・`Compliance.lean` の Legal Hold/Write-Only 封緘/通報束縛・`ProcedureTemplate.lean` のポリシー保存と審査分離）をモデル上で機械検証しています。
 - 模擬 S3 では TypeScript・Go・Rust 間の 6 MiB マルチパート転送を照合し、各 SDK（TS / Rust / Go / Android / iOS）の単体テストおよび Social Graph テストを確認しています。
 - ローカル OIDF の HAIP 1.0 試験で、OpenID4VCI の mdoc Wallet は Wallet 起点と発行者起点の各オファー形式で全23件が `PASSED`。OpenID4VP は同じ mdoc の提示と、mdoc・SD-JWT VC の Verifier を検証しました。画面確認を要する項目はスクリーンショット添付済みの `REVIEW` です。[試験結果と範囲](conformance/openid4vc.md)。
-- 実ストレージでの 5 GB・10 GB 転送、実機での送受信、実負荷での障害復旧・鍵ローテーション、独立したセキュリティーレビューは今後の検証対象です。詳細は [英語 README の検証範囲・開発手順](../README.md#validation-status) を参照してください。
+- 自動運用準備ドリル（`npm run ops:drill`）により、32 並列 PQC 配送・Inbox 回収・ACK、`KeySuccessionCert` ローテーション＋`seq` ロールバック拒否＋Profile E 即時失効、SQLite WAL 再起動復旧、定数メモリ・ストリーミングマルチパート転送（ファイルバック S3 シミュレーター・実 S3/R2 向け CLI オプション対応）を継続検証し、`npm run release:check` でクロススタック版数と必須成果物の整合を確認しています。
+- 実ストレージでの 5 GB・10 GB 転送、実機での送受信、ステージング環境での継続負荷・障害復旧、独立したセキュリティーレビューは今後の検証対象です。手順とチェックリストは [本番準備・運用ランブック](operations/production-readiness-ja.md)（[CHANGELOG](../CHANGELOG.md)）および [英語 README の検証範囲・開発手順](../README.md#validation-status) を参照してください。
 
 ## プロジェクトメトリクス
 
@@ -91,7 +92,7 @@ soraneSend は、自己検証可能な `did:jwk` と署名付き `EndpointManife
 ## 設計書・仕様一覧
 
 - **[soraneSend 総合設計書・技術解説書（全機能網羅・soraneDocs 対応）](architecture/soranesend-comprehensive-guide-ja.md)** · [概要解説スライド（Marp / PPTX 互換）](architecture/soranesend-overview-slides-ja.marp.md) · [ドキュメント一覧（soraneDocs Live Base View）](soranesend-docs.base.md)
-- [取扱説明書（利用者・現場運用者マニュアル）](manual/user-manual-ja.md)
+- [取扱説明書（利用者・現場運用者マニュアル）](manual/user-manual-ja.md) · [本番準備・運用ランブック](operations/production-readiness-ja.md) · [変更履歴（CHANGELOG）](../CHANGELOG.md)
 - [文書配信プロトコル設計書](design/distributed-document-delivery-ja.md)
 - [全層暗号アジリティーと予行演習（Fire Drill）](design/crypto-agility-and-fire-drill-ja.md)
 - [DID 管理モデル・Pairwise Spam 対策・Social Graph 設計書](design/did-management-and-social-graph-ja.md)
