@@ -109,13 +109,17 @@ function createMockElement(id = '') {
 
 test('PWA static security invariants: strict CSP, zero inline styles, and service worker precaching', async () => {
   const html = await readFile(new URL('../site/lab/index.html', import.meta.url), 'utf8');
-  const appJs = await readFile(new URL('../site/lab/app.js', import.meta.url), 'utf8');
+  const appJs = (await Promise.all([
+    readFile(new URL('../site/lab/app.js', import.meta.url), 'utf8'),
+    readFile(new URL('../site/lab/ai-ui.js', import.meta.url), 'utf8'),
+    readFile(new URL('../site/lab/wallet-ui.js', import.meta.url), 'utf8'),
+  ])).join('\n');
   const swJs = await readFile(new URL('../site/lab/sw.js', import.meta.url), 'utf8');
   const buildMjs = await readFile(new URL('../site/build.mjs', import.meta.url), 'utf8');
 
   // 1. No inline style="..." attributes in index.html and no .style. assignments in app.js
   assert.equal(/style\s*=/.test(html), false, 'index.html must not contain inline style attributes');
-  assert.equal(/\.style\./.test(appJs), false, 'app.js must not assign inline element.style properties');
+  assert.equal(/\.style\./.test(appJs), false, 'site/lab/*.js must not assign inline element.style properties');
 
   // 2. CSP in site/build.mjs must NOT allow bare http: in connect-src and must include form-action 'self'
   assert.equal(/connect-src[^;\n]*\bhttp:/.test(buildMjs), false, 'CSP connect-src must not include bare http:');
