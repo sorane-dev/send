@@ -11,10 +11,11 @@
   <script type="module" src="./spot.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#spot-main">本文へ移動</a>
   <header class="site-head"><div class="shell header-inner">
     <a class="brand" href="./"><img src="/assets/sorane-send.svg" alt="" width="36" height="36"> soraneSpot</a>
   </div></header>
-  <main class="shell">
+  <main id="spot-main" class="shell" tabindex="-1">
     <p class="evaluation">評価版です。テスト用のデータを入力してください。</p>
     <p id="status" role="status">読み込んでいます…</p>
     <p id="offline-ready" class="hint" role="status" hidden></p>

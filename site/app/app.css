@@ -1402,3 +1402,71 @@ dialog.modal::backdrop { background: rgba(20, 38, 74, 0.5); }
     width: 100%;
   }
 }
+
+/* Skip link (WCAG 2.4.1) */
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0.5rem;
+  z-index: 1100;
+  padding: 0.55rem 0.95rem;
+  border-radius: 0.5rem;
+  background: var(--blue);
+  color: var(--white);
+  font-weight: 700;
+  text-decoration: none;
+}
+.skip-link:focus {
+  left: 0.75rem;
+  outline: 3px solid #3676e4;
+  outline-offset: 2px;
+}
+
+/* Offline / Recovery Status Banner */
+.network-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.85rem;
+  flex-wrap: wrap;
+  padding: 0.8rem 1rem;
+  margin-bottom: 1rem;
+  border-radius: var(--radius);
+  border: 1px solid #bfd4fa;
+  background: var(--accent);
+  color: var(--ink);
+}
+.network-banner.network-banner-offline {
+  background: var(--warn-bg);
+  border-color: #fdba74;
+  color: var(--warn-ink);
+}
+.network-banner.network-banner-error {
+  background: var(--danger-bg);
+  border-color: #fecaca;
+  color: var(--danger);
+}
+.network-banner.network-banner-recovery {
+  background: var(--ok-bg);
+  border-color: #86efac;
+  color: var(--ok-ink);
+}
+.network-banner-body { flex: 1; min-width: 14rem; }
+.network-banner-body strong { display: block; font-size: 0.92rem; }
+.network-banner-body p { margin: 0.15rem 0 0; }
+
+.merge-status-note {
+  margin-top: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+  border: 1px solid #bbf7d0;
+  font-weight: 600;
+}
+.merge-status-note.is-warn {
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  border-color: #fdba74;
+}
+
