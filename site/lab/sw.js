@@ -1,16 +1,18 @@
 const CACHE_PREFIX = 'sorane-send-lab-';
-const CACHE_NAME = `${CACHE_PREFIX}v39`;
+const CACHE_NAME = `${CACHE_PREFIX}v40`;
 const ASSETS = [
   './',
   './index.html',
   '../app/form/',
   './app.css',
   './app.js',
+  './ai-ui.js',
   './knowledge-pack-store.js',
   '../app/vault-store.js',
   '../app/shared-utils.js',
   './pqc-ui.js',
   './roster-ui.js',
+  './wallet-ui.js',
   '../app/site-entry.procedure.md',
   '../app/employee-onboarding.procedure.md',
   '../app/study-session.procedure.md',
