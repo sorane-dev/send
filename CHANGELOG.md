@@ -12,16 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Offline / online recovery UX (`/app/`)**: persistent `#network-status-banner` surfacing offline readiness, sticky sync-failure retry actions, automatic reconnect sync, and one-click publishing for offline-created ledgers.
 - **Zero-dependency static site checking (`npm run check:site`)**: TypeScript `checkJs` verification across `site/app/`, `site/lab/`, `site/spot/`, and `site/legal-intake.js` against emitted `protocol/*.d.ts` declarations, wired into CI.
 - **Automated WCAG 2.1 AA accessibility audit (Playwright / CDP E2E)**: verifies skip links, landmark targets, accessible names, ARIA role/attribute conformance, WAI-ARIA Tabs Pattern keyboard navigation, and computed contrast ratios across `/app/` and `/spot/`.
-- **Release readiness gate & operational readiness drill**: `npm run release:check` (`scripts/check-release-readiness.mjs`), `npm run ops:drill` (`scripts/ops-readiness-drill.mjs`), and bilingual production readiness runbooks (`docs/operations/production-readiness.md`, `docs/operations/production-readiness-ja.md`).
+- **Release readiness gate & operational readiness drill**: `npm run release:check` (`scripts/check-release-readiness.mjs`, including `--tag` release verification), `npm run ops:drill` (`scripts/ops-readiness-drill.mjs`), and bilingual production readiness runbooks (`docs/operations/production-readiness.md`, `docs/operations/production-readiness-ja.md`).
+- **OIDC / SSF interoperability & MCP AuthZEN PDP**: added Shared Signals (CAEP/RISC) OIDF & monban interop CI workflow (`.github/workflows/shared-signals.yml`), alias lifecycle verification, and AuthZEN PDP authorization evaluation (`worker/authzen-evaluation.ts`, `mcp/delivery-tools.ts`).
+- **Android My Number Wallet preview & Inter-Organizational Handoff design**: added Android Wallet My Number presentation request preview dialog (`AndroidMyNumberWalletDialog.kt`) and inter-organizational personal data handoff design/profiles (`docs/design/inter-organizational-handoff-ja.md`).
 
 ### Changed
 - **Codebase modularity**:
   - Split `worker/delivery-relay.ts` into domain route modules (`worker/relay-{context,admin-routes,blob-routes,identity-routes,inbox-routes}.ts`).
-  - Split `crates/send-relay-bin/src/router.rs` and `router/tests.rs` into domain submodules, and split `crates/send-client/src/lib.rs` into `vault`, `receipt`, `client`, and `tests`.
+  - Split `crates/send-relay-bin/src/router.rs`, `router/tests.rs`, and `sqlite_store.rs` (`sqlite_store/{compliance,tests}.rs`) into domain submodules, and split `crates/send-client/src/lib.rs` into `vault`, `receipt`, `client`, and `tests`.
   - Split `mcp/server.ts` into `mcp/{catalog,helpers,tool-context,delivery-tools,oid4vp-tools,blob-tools,roster-tools}.ts`.
-  - Split `site/app/` (`shared-utils.js`, `attachments.js`, `create-form.js`, `roster-merge.js`) and `site/lab/` (`wallet-ui.js`, `ai-ui.js`), eliminating duplicate `vault-store.js`.
+  - Split `site/app/` (`shared-utils.js`, `attachments.js`, `create-form.js`, `responses-ui.js`, `roster-merge.js`) and `site/lab/` (`wallet-ui.js`, `ai-ui.js`), eliminating duplicate `vault-store.js`.
   - Split `scripts/generate-bom.mjs` into `scripts/bom-cbom-inventory.mjs` and `scripts/bom-validation.mjs`.
-- **CI hygiene**: deduplicated PR workflow runs (`push: branches: [main]` + PR-scoped `concurrency`), aligned Cloudflare Workers `compatibility_date` to `2026-12-28`, and refreshed `metrics/` snapshots.
+- **CI & release hygiene**: deduplicated PR workflow runs (`push: branches: [main]` + PR-scoped `concurrency` across workflows including `shared-signals.yml`), hardened `.github/workflows/release.yml` with `check:site`, `check:worker`, `cbom:accept`, and `--tag` release verification, aligned Cloudflare Workers `compatibility_date` to `2026-12-28`, and refreshed `metrics/` snapshots.
 
 ### Fixed
 - Eliminated 110 production `Mutex::lock().unwrap()` panic points in Rust SQLite/core stores with lock-poisoning recovery.

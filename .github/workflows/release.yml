@@ -27,10 +27,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Verify tests, build, and BOM compliance
+      - name: Verify tests, build, release readiness, and BOM compliance
         run: |
           npm ci --ignore-scripts
           npm run bom:check
+          npm run cbom:accept
+          npm run check:site
+          npm run check:worker
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            npm run release:check -- --tag "${GITHUB_REF_NAME}"
+          else
+            npm run release:check
+          fi
           npm test
           npm run build:site
 
@@ -52,7 +60,7 @@ jobs:
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
             -czf release-dist/send-client-linux-x86_64.tar.gz -C target/release send-client
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
-            -czf release-dist/send-protocol-site.tar.gz protocol worker mcp deploy dist package.json package-lock.json LICENSE-MIT LICENSE-APACHE
+            -czf release-dist/send-protocol-site.tar.gz protocol worker mcp deploy dist package.json package-lock.json CHANGELOG.md LICENSE-MIT LICENSE-APACHE
 
           node scripts/generate-bom.mjs --out-dir release-dist --timestamp "${COMMIT_TS}"
 

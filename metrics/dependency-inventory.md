@@ -1,6 +1,6 @@
 # Direct dependency inventory
 
-Snapshot: `2026-12-29` / commit `7535bac`
+Snapshot: `2026-12-29` / commit `1c9b5f1`
 
 Runtime dependency source: 2,840,489 lines total (152,351 npm, 2,688,138 Rust; 30 npm packages, 286 Rust crates in the resolved runtime graph).
 
