@@ -2,6 +2,12 @@
 import createQr from './vendor/qrcode.mjs';
 import './vendor/jsQR.js';
 
+/**
+ * @param {HTMLCanvasElement} canvas
+ * @param {string} value
+ * @param {'Numeric' | 'Alphanumeric' | 'Byte' | 'Kanji'} [mode]
+ * @param {'L' | 'M' | 'Q' | 'H'} [errorCorrection]
+ */
 export function drawQrCode(canvas, value, mode = 'Byte', errorCorrection = 'L') {
   const qr = createQr(0, errorCorrection);
   qr.addData(value, mode);
@@ -72,7 +78,7 @@ export async function readResponseQrImage(file, { acceptPrefixes = ['SPOT1:', 's
 export async function startCameraQrScanner(videoEl, {
   acceptPrefixes = ['SPOT1:', 'sdd1:'],
   onDetect,
-  onError,
+  onError = undefined,
   cooldownMs = 2500,
 }) {
   if (!navigator.mediaDevices?.getUserMedia) {

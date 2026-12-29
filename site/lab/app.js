@@ -198,6 +198,7 @@ const state = {
   githubAiSession: null, // In-memory only (short-lived GitHub App expiring user token; never persisted in plain localStorage)
 };
 
+/** @type {(id: string) => any} */
 const $ = (id) => document.getElementById(id);
 
 function updateUnreadBadge() {
@@ -230,12 +231,13 @@ function stageFileForChat(file) {
   $('composer-input')?.focus?.();
 }
 
+let toastTimer = null;
 function toast(msg, kind = 'ok') {
   const el = $('toast');
   el.textContent = msg;
   el.className = `toast ${kind}`;
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.add('hidden'), 3800);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3800);
 }
 
 let vaultSession = null;
@@ -1242,7 +1244,7 @@ async function addContactForChat(query, label, requireManifest = false, stillCon
 
 function storageContext(identity) {
   return {
-    relay: { priority: 1, url: getRelayApiBase(identity.relayUrl), provider: 'custom' },
+    relay: { priority: 1, url: getRelayApiBase(identity.relayUrl), provider: /** @type {const} */ ('custom') },
     auth: { rootPrivateJwk: identity.signing.privateJwk, rootPublicJwk: identity.signing.publicJwk },
   };
 }
@@ -2027,14 +2029,15 @@ async function syncInbox(quiet = false) {
           trustLevel: 'self_asserted',
         }, false);
       }
+      const payload = /** @type {any} */ (opened.payload);
       const list = (state.messages[senderKh] = state.messages[senderKh] || []);
       if (!list.some((m) => m.id === item.envelope_id)) {
-        const ref = opened.payload?.blob_ref ?? opened.payload?.body?.blob_ref;
-        const inline = opened.payload?.body_bytes ?? opened.payload?.body?.bytes_b64;
-        const attachment = ref ? { name: ref.filename || opened.payload?.filename || 'attachment.bin', ref, docId: opened.docId }
-          : typeof inline === 'string' ? { name: opened.payload?.filename || 'attachment.bin', inline }
+        const ref = payload?.blob_ref ?? payload?.body?.blob_ref;
+        const inline = payload?.body_bytes ?? payload?.body?.bytes_b64;
+        const attachment = ref ? { name: ref.filename || payload?.filename || 'attachment.bin', ref, docId: opened.docId }
+          : typeof inline === 'string' ? { name: payload?.filename || 'attachment.bin', inline }
           : undefined;
-        const payloadKind = opened.payload?.kind || null;
+        const payloadKind = payload?.kind || null;
         let actorBadge = '';
         if (opened.verifiedActor?.kind === 'delegated_agent') {
           const lbl = opened.verifiedActor.agentLabel || 'AI Agent';
@@ -2045,7 +2048,7 @@ async function syncInbox(quiet = false) {
 
         const ts = typeof item.received_at === 'number' && Number.isFinite(item.received_at) ? item.received_at : Date.now();
         if (payloadKind === 'oid4vp.request') {
-          const rawPayload = readCredentialMessageText(opened.payload);
+          const rawPayload = readCredentialMessageText(payload);
           list.push({
             id: item.envelope_id,
             dir: 'in',
@@ -2057,7 +2060,7 @@ async function syncInbox(quiet = false) {
             ...(actorBadge ? { actorBadge } : {}),
           });
         } else if (payloadKind === KIND_SELECTIVE_DISCLOSURE) {
-          const rawPayload = readCredentialMessageText(opened.payload);
+          const rawPayload = readCredentialMessageText(payload);
           const decoded = decodeSelectiveDisclosure(rawPayload);
           list.push({
             id: item.envelope_id,
@@ -2071,8 +2074,8 @@ async function syncInbox(quiet = false) {
             ...(actorBadge ? { actorBadge } : {}),
           });
         } else if (payloadKind === 'oid4vp.response') {
-          const rawPayload = readCredentialMessageText(opened.payload);
-          const { id, result: verification = {} } = await checkMdocReply(rawPayload, opened.senderDid, identity);
+          const rawPayload = readCredentialMessageText(payload);
+          const { id, result: verification = /** @type {any} */ ({}) } = await checkMdocReply(rawPayload, opened.senderDid, identity);
           if (state.identity !== identity) return;
           if (id) delete state.mdocSessions[id];
           list.push({
@@ -2087,10 +2090,10 @@ async function syncInbox(quiet = false) {
           });
         } else {
           const text = attachment?.name
-            ?? opened.payload?.text
-            ?? opened.payload?.body?.text
-            ?? (typeof opened.payload?.body === 'string' ? opened.payload.body : undefined)
-            ?? JSON.stringify(opened.payload);
+            ?? payload?.text
+            ?? payload?.body?.text
+            ?? (typeof payload?.body === 'string' ? payload.body : undefined)
+            ?? JSON.stringify(payload);
           list.push({
             id: item.envelope_id,
             dir: 'in',
@@ -2105,7 +2108,7 @@ async function syncInbox(quiet = false) {
           state.unreadCounts[senderKh] = (state.unreadCounts[senderKh] || 0) + 1;
         }
       }
-      const ackRef = opened.payload?.blob_ref ?? opened.payload?.body?.blob_ref;
+      const ackRef = payload?.blob_ref ?? payload?.body?.blob_ref;
       processedIds.push({
         envelopeId: item.envelope_id,
         senderDid: opened.senderDid,
@@ -2656,7 +2659,7 @@ async function reportMessage(msg, peer) {
     reporterPrivateJwk: state.identity.signingPrivateJwk,
     reporterPublicJwk: state.identity.signingPublicJwk,
     senderDid,
-    reasonCode,
+    reasonCode: /** @type {import('../app/protocol/abuse-report.js').AbuseReasonCode} */ (reasonCode),
     ...(description ? { description } : {}),
     ...(msg.attachment?.sha256 ? { attachmentSha256: msg.attachment.sha256 } : {}),
     ...(typeof msg.text === 'string' && msg.text ? { excerpt: msg.text.slice(0, 500) } : {}),
@@ -3192,6 +3195,7 @@ function openAddCardModal() {
   $('modal-add-card').showModal();
 }
 
+/** @param {{ preferredKind?: string }} [opts] */
 function openAddCardForDisclosure({ preferredKind = CARD_KINDS.MY_NUMBER_CARD } = {}) {
   state.pendingReturnToDisclosure = {
     requestMsg: state.disclosureContext?.requestMsg || null,
@@ -3575,7 +3579,7 @@ function syncOid4vpClaimChecksFromInput() {
   if (picker) {
     picker.classList.toggle('hidden', docType !== '' && !docType.includes('mynumber'));
   }
-  for (const cb of document.querySelectorAll('.req-claim-cb') || []) {
+  for (const cb of /** @type {NodeListOf<HTMLInputElement>} */ (document.querySelectorAll('.req-claim-cb'))) {
     const key = cb.dataset?.reqClaim;
     if (key) cb.checked = claimNames.has(key);
   }
@@ -3584,7 +3588,7 @@ function syncOid4vpClaimChecksFromInput() {
 function syncOid4vpInputFromClaimChecks() {
   const knownKeys = new Set();
   const checkedKeys = [];
-  for (const cb of document.querySelectorAll('.req-claim-cb') || []) {
+  for (const cb of /** @type {NodeListOf<HTMLInputElement>} */ (document.querySelectorAll('.req-claim-cb'))) {
     const key = cb.dataset?.reqClaim;
     if (!key) continue;
     knownKeys.add(key);
@@ -3728,7 +3732,7 @@ async function republishManifest() {
   const relayUrl = $('settings-relay-url').value.trim() || DEFAULT_PUBLIC_RELAY_URL;
   const prevManifest = state.identity.manifest;
   const nextSeq = (prevManifest?.seq ?? 0) + 1;
-  const relays = [{ priority: 1, url: getRelayApiBase(relayUrl), provider: 'cloudflare' }];
+  const relays = [{ priority: 1, url: getRelayApiBase(relayUrl), provider: /** @type {const} */ ('cloudflare') }];
   const encryptionKeys = Array.isArray(prevManifest?.encryption_keys) && prevManifest.encryption_keys.length > 0
     ? prevManifest.encryption_keys
     : [{
@@ -3905,7 +3909,7 @@ async function init() {
   };
   $('btn-open-settings').addEventListener('click', openSettingsModal);
   $('me-avatar').addEventListener('click', openSettingsModal);
-  for (const btn of document.querySelectorAll('.close-modal')) {
+  for (const btn of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll('.close-modal'))) {
     btn.addEventListener('click', () => $(btn.dataset.close).close());
   }
 
@@ -4009,8 +4013,8 @@ async function init() {
   $('storage-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     if (!state.identity) return;
-    const form = event.currentTarget;
-    const body = Object.fromEntries(new FormData(form));
+    const form = /** @type {any} */ (event.currentTarget);
+    const body = /** @type {any} */ (Object.fromEntries(new FormData(form)));
     body.force_path_style = form.elements.force_path_style.checked;
     const { relay, auth } = storageContext(state.identity);
     form.querySelector('button[type="submit"]').disabled = true;
@@ -4520,7 +4524,8 @@ function renderAiMessages() {
 }
 
 function collectSelectedAiContext() {
-  const context = { activeMode: state.activeMode };
+  /** @type {import('../app/protocol/ai-assistant.js').AiContextInput & Record<string, any>} */
+  const context = { activeMode: /** @type {'chat' | 'wallet' | 'ai'} */ (state.activeMode) };
 
   if ($('ai-attach-chat')?.checked && state.activePeer) {
     const peer = state.contacts[state.activePeer];
@@ -4562,7 +4567,7 @@ async function handleAiQuestion(rawQuestion) {
     await ensureKnowledgePackLoaded();
     const context = collectSelectedAiContext();
     const scope = state.knowledgeScope || 'all';
-    context.knowledgeScope = scope;
+    context.knowledgeScope = /** @type {import('../app/protocol/ai-assistant.js').KnowledgeScope} */ (scope);
 
     let packReferences = null;
     if (state.knowledgePack && scope !== 'send-guide') {
@@ -4937,7 +4942,7 @@ function initAiAndWalletModes() {
     toast('GitHub App disconnected and in-memory token cleared');
   });
 
-  for (const chip of document.querySelectorAll('.chip-btn')) {
+  for (const chip of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll('.chip-btn'))) {
     chip.addEventListener('click', () => {
       const prompt = chip.dataset?.aiPrompt;
       if (prompt) handleAiQuestion(prompt).catch((err) => toast(err.message, 'err'));
@@ -5050,7 +5055,7 @@ function initAiAndWalletModes() {
     if (btn) btn.disabled = true;
     try {
       const disarmed = await disarmGovXmlAttachment(activePreviewSource.bytes, activePreviewSource.filename);
-      downloadFile(new Blob([disarmed.bytes], { type: disarmed.mimeType }), disarmed.filename);
+      downloadFile(new Blob([/** @type {BlobPart} */ (disarmed.bytes)], { type: disarmed.mimeType }), disarmed.filename);
       const extra = disarmed.summary.signatureInvalidated
         ? '（注: 無害化に伴い元の電子署名は無効化されます）'
         : '';

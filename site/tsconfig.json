@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "allowJs": true,
+    "checkJs": true,
+    "strict": false,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "rootDirs": [".", "../node_modules/.cache/send-site-types"],
+    "paths": {
+      "/app/protocol/*": ["../node_modules/.cache/send-site-types/app/protocol/*"]
+    }
+  },
+  "include": [
+    "./types.d.ts",
+    "./app/*.js",
+    "./lab/*.js",
+    "./spot/*.js",
+    "./legal-intake.js"
+  ],
+  "exclude": [
+    "./app/sw.js",
+    "./lab/sw.js",
+    "./spot/sw.js"
+  ]
+}

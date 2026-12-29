@@ -186,7 +186,7 @@ export function buildOid4vpRequestEnvelopePayload({
   namespace,
   claimNames,
   clientId,
-  nonce,
+  nonce = undefined,
   statutoryBasis = null,
 }) {
   const cleanClaims = (claimNames || []).map((c) => String(c).trim()).filter(Boolean);

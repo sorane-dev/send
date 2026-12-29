@@ -3,12 +3,12 @@ import { publicJwkFromDidJwk } from '/app/protocol/delivery-envelope.js';
 import { loadLegalIntake, parseLegalIntakeConfig } from '/app/protocol/legal-intake.js';
 import { prepareSpotResponseV2, submitSpotResponseV2 } from '/app/protocol/spot-intake.js';
 
-const form = document.getElementById('legal-intake-form');
+const form = /** @type {HTMLFormElement} */ (document.getElementById('legal-intake-form'));
 const status = document.getElementById('legal-intake-status');
 const retry = document.getElementById('legal-intake-retry');
 const receipt = document.getElementById('legal-intake-receipt');
-const send = form.querySelector('button[type=submit]');
-const reply = form.elements.namedItem('reply');
+const send = /** @type {HTMLButtonElement} */ (form.querySelector('button[type=submit]'));
+const reply = /** @type {HTMLInputElement} */ (form.elements.namedItem('reply'));
 const messages = JSON.parse(form.dataset.messages);
 let pending;
 
@@ -42,7 +42,7 @@ async function start() {
     event.preventDefault();
     if (send.disabled || pending) return;
     const input = new FormData(form);
-    const did = input.get('reply').trim();
+    const did = String(input.get('reply') ?? '').trim();
     if (did) {
       try {
         publicJwkFromDidJwk(did);
@@ -53,7 +53,7 @@ async function start() {
       }
     }
     const values = Object.fromEntries(['kind', 'requester', 'reference', 'details']
-      .map((key) => [key, input.get(key).trim()]));
+      .map((key) => [key, String(input.get(key) ?? '').trim()]));
     send.disabled = true;
     status.textContent = messages.sending;
     try {

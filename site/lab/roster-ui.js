@@ -80,6 +80,7 @@ import {
   spotRowV2ToRosterCreatedEvent,
 } from '../app/protocol/spot-intake.js';
 
+/** @type {Array<[string, string]>} */
 const STATUS_OPTIONS = [
   ['pending', '受付待ち'],
   ['active', '在籍・入所中'],
@@ -88,6 +89,7 @@ const STATUS_OPTIONS = [
   ['removed', '抹消済み'],
 ];
 
+/** @type {Array<[string, string]>} */
 const PROCEDURE_STATUS_OPTIONS = [
   ['pending', '審査待ち'],
   ['active', '審査済み'],
@@ -96,6 +98,7 @@ const PROCEDURE_STATUS_OPTIONS = [
   ['removed', '取り消し済み'],
 ];
 
+/** @type {Array<[string, string]>} */
 const REGISTRATION_STATUS_OPTIONS = [
   ['pending', '受付済み'],
   ['active', '確認済み'],
@@ -194,6 +197,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const version = document.createElement('p');
     version.className = 'small muted';
     version.textContent = `${template.id} · ${template.version}`;
+    /** @type {HTMLElement[]} */
     const elements = [heading, version];
     for (const [label, fields] of [['申請者の入力項目', template.intake_fields], ['審査担当の項目', template.review_fields]]) {
       if (fields.length === 0) continue;
@@ -731,6 +735,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const box = $('roster-hq-report');
     if (!box) return;
     const report = generateShelterSituationReport(roster, entries);
+    /** @type {Array<[string, Record<string, number>]>} */
     const sections = [
       ['避難区分別', report.by_shelter_type],
       ['要配慮内訳', report.by_assistance_category],
@@ -1575,7 +1580,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     linkChecks.set(invitation, 'checking');
     if (screen === 'workspace' && currentRecord() === rec && detailPanel === 'share') renderOnlineLinkStatus(rec);
     const result = await getOnlineFormLinkStatus(invitation.form.relay, invitation.id)
-      .catch(() => ({ status: 'unknown' }));
+      .catch(() => (/** @type {const} */ ({ status: 'unknown' })));
     if (state.identity !== identity || ensureStore()[rec.roster.roster_id] !== rec || rec.invitation !== invitation) return;
     if (result.status === 'available' && result.expiresAt !== null) {
       linkChecks.set(invitation, 'available');
@@ -1904,7 +1909,10 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       if (!stillCurrent()) return 0;
       entryIds.add(row.entryId);
       existingEnvelopeIds.add(row.envelopeId);
-      const dups = findDuplicateCandidates(existingEntries, ev.body.dedup_digests || []);
+      const dups = findDuplicateCandidates(
+        existingEntries,
+        ev.body.kind === 'entry.created' ? (ev.body.dedup_digests || []) : [],
+      );
       if (dups.length > 0 && !row.correctionRequestId) {
         duplicates.push({
           sourceEntryId: ev.entry_id,
@@ -2299,7 +2307,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       row.remove();
     });
 
-    row._refs = { labelInput, typeSel, extraInput, reqCb };
+    /** @type {any} */ (row)._refs = { labelInput, typeSel, extraInput, reqCb };
     row.append(labelInput, typeSel, extraInput, reqLabel, delBtn);
     builderList.append(row);
   }
@@ -2572,7 +2580,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const canvas = $('evac-pass-qr');
     if (canvas) {
       const { drawQrCode } = await import('../spot/qr.js');
-      drawQrCode(canvas, token, { moduleSize: 5, quietZone: 4 });
+      drawQrCode(canvas, token);
     }
     card.classList.remove('hidden');
   }
@@ -2632,6 +2640,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
             checkin_id: `chk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             kind: roundId,
             recorded_at: Date.now(),
+            actor_did: state.identity.did,
             note: verified.receiptCode ? `EVAC1:${verified.receiptCode}` : 'EVAC1',
           },
         },
