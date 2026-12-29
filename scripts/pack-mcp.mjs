@@ -16,12 +16,15 @@ const stage = mkdtempSync(join(tmpdir(), 'sorane-send-mcp-'));
 const destination = resolve(process.argv[2] ?? join(root, 'artifacts'));
 mkdirSync(destination, { recursive: true });
 try {
-  for (const folder of ['mcp', 'protocol']) mkdirSync(join(stage, folder));
+  for (const folder of ['mcp', 'protocol', 'worker']) mkdirSync(join(stage, folder));
   for (const file of readdirSync(join(root, 'mcp')).filter((entry) => entry.endsWith('.js'))) {
     copyFileSync(join(root, 'mcp', file), join(stage, 'mcp', file));
   }
   for (const file of readdirSync(join(root, 'protocol')).filter((entry) => entry.endsWith('.js'))) {
     copyFileSync(join(root, 'protocol', file), join(stage, 'protocol', file));
+  }
+  for (const file of ['authzen-evaluation.js', 'request-body.js']) {
+    copyFileSync(join(root, 'worker', file), join(stage, 'worker', file));
   }
   cpSync(join(root, 'protocol/vendor'), join(stage, 'protocol/vendor'), {
     recursive: true, filter: (source) => !source.endsWith('.d.mts'),

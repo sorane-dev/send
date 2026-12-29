@@ -68,7 +68,7 @@ const server = createServer({ cert: await readFile(certPath), key: await readFil
     response.writeHead(500).end();
   }
 });
-await new Promise((resolve, reject) => server.listen(Number(pushUrl.port || 443), '127.0.0.1', resolve).once('error', reject));
+await new Promise((resolve, reject) => server.listen(Number(pushUrl.port || 443), process.env.LOCAL_SSF_LISTEN_HOST ?? '127.0.0.1', resolve).once('error', reject));
 
 try {
   const version = await api('/api/server');

@@ -1,0 +1,93 @@
+name: Shared Signals interoperability
+
+on:
+  workflow_dispatch:
+    inputs:
+      monban:
+        description: Run the monban Workerd test using the configured read-only monban token
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/workflows/shared-signals.yml'
+      - 'deploy/shared-signals/**'
+      - 'deploy/oidc-registration/compose.oidf.yml'
+      - 'worker/**'
+      - 'protocol/**'
+      - 'wrangler.jsonc'
+      - 'package-lock.json'
+
+permissions:
+  contents: read
+
+jobs:
+  oidf-push:
+    name: OIDF receiver push (${{ matrix.auth }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        auth: [static, dynamic]
+    env:
+      COMPOSE_FILE: deploy/oidc-registration/compose.oidf.yml
+      LOCAL_OIDF_SUITE: https://localhost:8443
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci --ignore-scripts && npm run build
+      - name: Start the OpenID Foundation suite
+        run: |
+          docker compose up -d
+          docker compose exec -T nginx cat /etc/ssl/certs/nginx-selfsigned.crt > "$RUNNER_TEMP/oidf-ca.pem"
+          curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-all-errors --max-time 5 \
+            --cacert "$RUNNER_TEMP/oidf-ca.pem" "$LOCAL_OIDF_SUITE/api/server"
+      - name: Run the SSF Receiver CAEP Interop push plan
+        env:
+          SSF_AUTH_MODE: ${{ matrix.auth }}
+        run: |
+          gateway="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$(docker compose ps -q server)")"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$gateway" \
+            -addext "subjectAltName=IP:$gateway" -keyout "$RUNNER_TEMP/receiver.key" -out "$RUNNER_TEMP/receiver.pem"
+          LOCAL_SSF_LISTEN_HOST="$gateway" LOCAL_SSF_RECEIVER="https://$gateway:8795" \
+            NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/oidf-ca.pem" node deploy/shared-signals/test-oidf-local.mjs \
+              "$RUNNER_TEMP/receiver.pem" "$RUNNER_TEMP/receiver.key" --auth "$SSF_AUTH_MODE"
+      - name: Stop the suite
+        if: always()
+        run: docker compose down --volumes
+
+  monban-workerd:
+    name: monban RISC push to Send Workerd
+    if: github.event_name == 'workflow_dispatch' && inputs.monban
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: digital-go-jp/monban
+          ref: 6bdf2d63a3abdd99f3b92305945959fe2f51df38
+          token: ${{ secrets.MONBAN_CHECKOUT_TOKEN }}
+          path: .monban-interop
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            .monban-interop/package-lock.json
+      - run: npm ci --ignore-scripts && npm run build:site
+      - run: npm ci --ignore-scripts
+        working-directory: .monban-interop
+      - name: Check account lifecycle across a signing key rotation
+        run: node deploy/shared-signals/test-monban-workerd.mjs .monban-interop

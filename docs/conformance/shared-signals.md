@@ -45,7 +45,7 @@ issuer's HTTPS origin.
 
 ## Account lifecycle
 
-A disable hides the matching OIDC-backed alias from fresh public resolution and prevents new OIDC publication by that subject. An enable restores visibility to the existing binding unless another policy suspends it. The receiver needs the verified issuer-local subject stored when an alias is bound. Older records without that field have to be verified again before relying on signals.
+A disable hides matching OIDC-backed directory entries from both public alias resolution and the account lookup API. It also prevents new OIDC publication by that subject. An enable restores visibility to the existing binding unless another policy suspends it. The receiver needs the verified issuer-local subject stored when an alias is bound. Older records without that field have to be verified again before relying on signals.
 
 The PWA refreshes resolution when opening a new chat by alias. Existing conversations retain the recipient's pinned DID and encryption keys. Delivery addressed directly to those keys uses its existing policy, and the signal leaves stored encrypted messages and vault keys intact. A CAEP session-revoked event does not change alias visibility. Send's OIDC registration does not create an IdP-backed Send session.
 
@@ -74,3 +74,23 @@ Set `LOCAL_OIDF_SUITE` to the suite origin. The pinned Compose setup uses
 OIDF Suite 5.3.5 at revision `246b2c1`, local plan `eLRZzgIwIYXfU`, recorded **11 PASSED** in the [SSF Receiver CAEP Interop push plan](https://openid.net/certification/ssf_testing/) with static authorization. The run covered stream creation and deletion, requested and unsolicited verification, wrong state and stream subject rejection, a mismatched stream issuer, supported events, invalid SET rejection, queued and repeated delivery, and CAEP events. The suite sent HTTPS requests to the Send push dispatcher backed by its in-memory store. The runner used the operator's stream-management code.
 
 On the same suite release, plan `Hptn8tVXBDhGP` recorded **12 PASSED** with dynamic authorization and `client_secret_basic`. The expiry module issued a 20-second access token, delivered another event after expiry, and observed stream deletion with a new token. The static variant also passed all 11 modules on rerun (`GNExGLKw0rwQp`).
+
+## Regression checks in CI
+
+The Shared Signals interoperability workflow runs both OIDF push variants. Its
+optional `monban` dispatch input also runs the monban account lifecycle against
+the production Worker entry point and its SQLite Durable Objects in Workerd.
+That job uses a read-only `MONBAN_CHECKOUT_TOKEN` to fetch the pinned monban
+checkout. To run the same check with an existing local checkout, build the site,
+install dependencies in that monban checkout, and run:
+
+```sh
+npm run build:site
+WRANGLER_SEND_METRICS=false node deploy/shared-signals/test-monban-workerd.mjs ~/repo/monban
+```
+
+The local fixture routes monban's signed push requests through the Workerd test
+harness. It checks stream verification, account disable and enable for the same
+pairwise subject, and a delayed disable signed by the previous key. The two
+public verification keys overlap while the transmitter changes its active key.
+Both public directory lookups retain the state from the newer event.
