@@ -8,12 +8,18 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
   const html = await readFile(new URL('../site/app/index.html', import.meta.url), 'utf8');
   const css = await readFile(new URL('../site/app/app.css', import.meta.url), 'utf8');
   const appJs = await readFile(new URL('../site/app/app.js', import.meta.url), 'utf8');
+  const appModulesJs = (await Promise.all([
+    readFile(new URL('../site/app/app.js', import.meta.url), 'utf8'),
+    readFile(new URL('../site/app/attachments.js', import.meta.url), 'utf8'),
+    readFile(new URL('../site/app/create-form.js', import.meta.url), 'utf8'),
+    readFile(new URL('../site/app/shared-utils.js', import.meta.url), 'utf8'),
+  ])).join('\n');
   const swJs = await readFile(new URL('../site/app/sw.js', import.meta.url), 'utf8');
   const headers = await readFile(new URL('../dist/_headers', import.meta.url), 'utf8');
 
   // Strict CSP compliance: no inline styles in HTML or JS
   assert.equal(/style\s*=/.test(html), false, 'site/app/index.html must not contain inline style attributes');
-  assert.equal(/\.style\./.test(appJs), false, 'site/app/app.js must not assign inline element.style properties');
+  assert.equal(/\.style\./.test(appModulesJs), false, 'site/app/*.js must not assign inline element.style properties');
   assert.match(headers, /\/app\/\*\n\s+Content-Security-Policy:[^\n]*img-src 'self' data: blob:/);
   assert.match(headers, /\/app\/\*\n\s+Content-Security-Policy:[^\n]*frame-src 'self' blob:/);
   assert.match(headers, /\/lab\/\*\n\s+Content-Security-Policy:/);
@@ -42,10 +48,10 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
   assert.match(html, /id="modal-entry-detail" class="modal modal-wide"/);
   assert.match(html, /id="detail-relation-box"/);
   assert.match(html, /id="detail-history"/);
-  assert.match(appJs, /assessAttachmentSafety/);
-  assert.match(appJs, /detectMagicFileType/);
-  assert.match(appJs, /function buildReviewIndex/);
-  assert.match(appJs, /storage_mode: blob/);
+  assert.match(appModulesJs, /assessAttachmentSafety/);
+  assert.match(appModulesJs, /detectMagicFileType/);
+  assert.match(appModulesJs, /function buildReviewIndex/);
+  assert.match(appModulesJs, /storage_mode: blob/);
 
   // Field UX: friendly supply tracking, A4 printable list, mobile card layout, and auto-sync
   assert.match(html, /id="ws-list-print-header"/);
@@ -56,7 +62,7 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
   assert.match(css, /@media \(max-width: 44rem\)/);
   assert.match(appJs, /checkin_id:/);
   assert.match(appJs, /recorded_at:/);
-  assert.doesNotMatch(appJs, /checkin_kind:/);
+  assert.doesNotMatch(appModulesJs, /checkin_kind:/);
 
   // Continuous scan UX & 390px mobile modal scrolling
   assert.match(html, /id="ws-scan-feedback"/);
