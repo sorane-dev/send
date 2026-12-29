@@ -1,0 +1,221 @@
+schema_version: "0.5"
+status: design_review
+workflow: inter_organizational_handoff
+common:
+  subject_reference: case_scoped
+  case_updates: signed_case_thread
+  concurrency:
+    revision: case_revision
+    expected_state: event_sequence
+    replay_key: operation_id_and_request_digest
+    new_revision_on: corrected_request_or_document
+  matching:
+    primary_evidence: trusted_case_reference
+    fallback: local_review_of_minimum_attributes
+    confirmation_requires: independent_evidence
+    review_on:
+      - variant_character
+      - former_name
+      - ambiguous_candidate
+      - missing_evidence
+    block_on:
+      - no_confirmed_binding
+      - conflicting_binding
+  delivery:
+    requires:
+      - verified_sender_and_recipient
+      - confirmed_subject_binding
+      - recipient_authorization
+      - sender_document_approval
+      - source_record_document_binding
+      - authorized_recipient_key
+      - document_ciphertext_binding
+      - unexpired_unrevoked_authorization
+    retry_key: authorization_id_and_ciphertext_id
+    amendment: new_revision_and_authorization
+    authorization_expiry_stops: new_delivery
+    revoke_on: [case_cancelled, case_superseded, recipient_key_invalid, authorization_reissued, sender_approval_withdrawn]
+    recipient_event: import_result
+    recheck_at: [upload_start, release_to_recipient]
+    attachment_recheck_at: [upload_permit_issue, attachment_finalize, release_to_recipient]
+  import:
+    deduplicate_by: recipient_case_revision_and_document
+    requires:
+      - current_case_revision
+      - active_destination_record
+      - unrevoked_case
+      - verified_source_and_document
+    receipt_event: document_verified
+    result_event: import_result
+  lifecycle:
+    initial: requested
+    terminal: [imported, cancelled]
+    transitions:
+      require_review:
+        from: [requested]
+        to: needs_review
+        actor: sender_matcher
+      confirm_binding:
+        from: [requested, needs_review]
+        to: matched
+        actor: sender_matcher
+      issue_authorization:
+        from: [matched]
+        to: authorized
+        actor: recipient_approver
+      reissue_authorization:
+        from: [authorized]
+        to: authorized
+        actor: recipient_approver
+        requires: [active_destination_record, unpublished_delivery]
+      publish_delivery:
+        from: [authorized]
+        to: delivered
+        actor: relay
+      record_receipt:
+        from: [delivered]
+        to: delivered
+        actor: recipient_importer
+      request_correction:
+        from: [requested, needs_review]
+        to: changes_requested
+        actor: sender_matcher
+      withdraw_approval:
+        from: [authorized, delivered]
+        to: changes_requested
+        actor: sender_approver
+      return_document:
+        from: [delivered]
+        to: changes_requested
+        actor: recipient_importer
+      start_corrected_revision:
+        from: [changes_requested]
+        to: requested
+        actor: recipient_requester
+        requires: [same_destination_subject, new_revision]
+      confirm_import:
+        from: [delivered]
+        to: imported
+        actor: recipient_importer
+        requires: [durable_business_import]
+      cancel_case:
+        from: [requested, needs_review, matched, authorized, delivered, changes_requested]
+        to: cancelled
+        actor: recipient_approver
+        requires: [import_not_committed]
+profiles:
+  school_record_transfer:
+    title: 学校間の指導要録の引継ぎ
+    stage: initial_poc
+    purpose: enrollment_record_transfer
+    linkage:
+      source_record: enrollment_record
+      destination_record: confirmed_admission_or_transfer
+      case_reference: admission_or_transfer_case
+    approvals: [origin_school_authorized_officer, destination_school_officer]
+    delivery_modes: [organization_to_organization]
+    delivery_sets:
+      - document: approved_school_enrollment_data
+        mode: organization_to_organization
+        recipient_roles: [school_records_officer]
+        transport: inline
+        source: generated_from_confirmed_local_record
+    document_preflight:
+      initial_input: registered_xlsx
+      extraction_profile: versioned_binding_spec
+      reviewed_bytes: exact_structured_body_bytes_to_send
+      document_hash: sha256
+      read_from_source: [student_name, student_birth_date, issuing_school, destination_school]
+      recipient_binding: registered_school_and_active_case_authorization
+      sender_binding: authenticated_sending_key_and_document_issuer
+      subject_binding: confirmed_subject_in_case
+      allowed_manual_override: false
+      block_on: [unsupported_source, ambiguous_field, missing_required_field, preview_mismatch, source_mismatch, subject_mismatch, destination_mismatch, payload_changed_after_approval]
+      missing_destination_followup: verified_business_record_or_signed_cover_sheet_bound_to_source_and_case
+      metadata_visibility: signed_encrypted_payload
+      envelope_routing: verified_recipient_manifest
+    structured_payload:
+      initial_media_type: application/json
+      initial_schema: versioned_poc_enrollment_subset
+      field_reference: mext_education_data_standard_5_1
+      model_reference: digital_agency_gif_education
+      existing_interchange: mutually_supported_applic_xml
+      existing_interchange_requires: verified_export_and_import_between_partner_installations
+      authorization_binding: data_type_media_type_schema_and_version
+      conversion_proof: source_hash_mapping_version_and_payload_hash
+      presentation:
+        input: verified_exchange_body
+        template: pinned_school_record_form_and_field_mapping
+        viewer: sorane_docs_read_only_iframe
+        pdf: authorized_export_from_same_record_revision
+      original_pdf_attachment: when_required_by_receiving_workflow
+      credential_extension:
+        stage: future_profile
+        claims: purpose_limited_json_profile_mapped_from_applic
+        model: w3c_vc_data_model_2_0
+        candidate_media_type: application/vc+cose
+        transport: encrypted_delivery_envelope_payload
+        verification: authorized_issuer_signature_schema_and_status
+      import_strategy: preview_and_atomic_apply_without_reentry
+      import_block_on: [unsupported_schema_version, incomplete_mapping, unknown_field, invalid_type, unknown_code]
+    block_on: [admission_withdrawn, destination_school_changed, unauthorized_origin_school]
+    acceptance: [A1, A2, A4, A5, A8, A9, A10, A11, A12, A13, A14, A15]
+    applic_acceptance: [A16]
+  shelter_relocation:
+    title: 二次避難所への引継ぎ
+    stage: reuse_validation
+    purpose: continuity_of_evacuee_support
+    linkage:
+      source_record: shelter_intake
+      destination_record: provisional_or_confirmed_reception
+      case_reference: relocation_case
+    approvals: [origin_shelter_officer, destination_shelter_officer]
+    delivery_modes: [organization_to_organization]
+    delivery_sets:
+      - document: relocation_intake_summary
+        mode: organization_to_organization
+        recipient_roles: [shelter_intake_officer]
+      - document: essential_care_needs
+        mode: organization_to_organization
+        recipient_roles: [destination_health_officer]
+    block_on: [relocation_cancelled, destination_shelter_changed]
+    acceptance: [A3]
+  employment_certificate:
+    title: 転職時の在職事項の証明
+    stage: design_example
+    purpose: provide_requested_employment_evidence
+    linkage:
+      source_record: former_employee_record
+      destination_record: subject_request_or_named_application
+      case_reference: subject_authorized_request
+    approvals: [subject, former_employer_certificate_officer]
+    delivery_modes: [to_subject, organization_to_organization_at_subject_request]
+    delivery_sets:
+      - document: requested_employment_certificate
+        mode: to_subject
+        recipient_roles: [subject]
+        claim_allowlist: [employment_period, work_description]
+        claim_source: subject_requested_subset
+      - document: requested_employment_certificate
+        mode: organization_to_organization_at_subject_request
+        recipient_roles: [designated_employer_verifier]
+        claim_allowlist: [employment_period, work_description]
+        claim_source: subject_requested_subset
+    block_on: [request_withdrawn, recipient_changed, unrequested_claim]
+    acceptance: [A6]
+  hospital_transfer:
+    title: 予定転院時の診療情報の引継ぎ
+    stage: design_example
+    purpose: continuity_of_care_after_transfer
+    linkage:
+      source_record: referring_hospital_patient_record
+      destination_record: accepted_referral
+      case_reference: referral_case
+    approvals: [referring_clinician, receiving_care_team]
+    delivery_modes: [organization_to_organization]
+    delivery_sets:
+      - document: referral_document_and_optional_discharge_summary
+        mode: organization_to_organization
+        recipient_roles: [receiving_care_team]
+    block_on: [referral_cancelled, unresolved_patient_binding, care_team_changed]
+    acceptance: [A7]
