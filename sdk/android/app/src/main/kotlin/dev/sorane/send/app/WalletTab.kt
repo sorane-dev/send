@@ -18,6 +18,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Contactless
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Lock
@@ -41,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,7 +70,9 @@ fun WalletTab(
     activity: ComponentActivity,
     storedSummaries: List<PasskeyPortraitStore.StoredCardSummary>,
     hasVaultFile: Boolean,
+    threads: List<ConversationThread>,
     onRefreshIndex: () -> Unit,
+    onOpenThread: (String) -> Unit,
     onNavigateToChatsForDisclosure: () -> Unit,
     externalScanTrigger: Boolean,
     onConsumeExternalScanTrigger: () -> Unit,
@@ -82,6 +86,7 @@ fun WalletTab(
     var cardBackSide by remember { mutableStateOf(false) }
     var myNumberRevealed by remember { mutableStateOf(false) }
     var scanOpen by remember { mutableStateOf(false) }
+    var showAndroidMyNumber by rememberSaveable { mutableStateOf(false) }
     var rescanKind by remember { mutableStateOf<PhysicalCardKind?>(null) }
     var pendingDeleteKind by remember { mutableStateOf<PhysicalCardKind?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -154,6 +159,7 @@ fun WalletTab(
 
         // OS Wallet Integration Status Banner
         Card(
+            onClick = { showAndroidMyNumber = true },
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
             modifier = Modifier.fillMaxWidth(),
@@ -180,14 +186,15 @@ fun WalletTab(
                     )
                     Text(
                         text = if (deviceSupport == CardSubstituteDeviceSupport.MAY_BE_SUPPORTED) {
-                            "属性証明にはOS標準のカード代替電磁的記録を利用できます。自分のカードの控えはこのウォレットに保存できます。"
+                            "属性証明にはOS標準のカード代替電磁的記録を利用できます。タップして内容と提示依頼を確認できます。"
                         } else {
-                            "カード代替電磁的記録の非対応端末です。ローカルPasskey保護でマイナンバーカード等を管理できます。"
+                            "カード代替電磁的記録の非対応端末です。ローカルPasskey保護で管理できます。タップして提示依頼を確認できます。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                Icon(Icons.Default.ChevronRight, contentDescription = null)
             }
         }
 
@@ -517,6 +524,19 @@ fun WalletTab(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteKind = null }) { Text("キャンセル") }
+            },
+        )
+    }
+
+    if (showAndroidMyNumber) {
+        AndroidMyNumberWalletDialog(
+            activity = activity,
+            deviceSupport = deviceSupport,
+            threads = threads,
+            onDismiss = { showAndroidMyNumber = false },
+            onOpenThread = { peerId ->
+                showAndroidMyNumber = false
+                onOpenThread(peerId)
             },
         )
     }
