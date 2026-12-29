@@ -59,6 +59,7 @@ export function createFieldRowElement(initial = {}, { list, onRemoved, onValidat
   const labelInput = document.createElement('input');
   labelInput.type = 'text';
   labelInput.placeholder = '項目名（例: 氏名）';
+  labelInput.setAttribute('aria-label', '項目名');
   labelInput.value = initial.label || '';
   labelInput.maxLength = 64;
   labelInput.required = true;
@@ -84,11 +85,13 @@ export function createFieldRowElement(initial = {}, { list, onRemoved, onValidat
   const extraInput = document.createElement('input');
   extraInput.type = 'text';
   const syncPlaceholder = () => {
-    extraInput.placeholder = typeSel.value === 'select'
+    const hint = typeSel.value === 'select'
       ? '選択肢（カンマ区切り）'
       : typeSel.value === 'file'
         ? '形式（例: pdf, jpg, png）'
         : '入力の補足（任意）';
+    extraInput.placeholder = hint;
+    extraInput.setAttribute('aria-label', hint);
   };
   syncPlaceholder();
   extraInput.value = initial.type === 'select'

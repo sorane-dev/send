@@ -14,6 +14,23 @@
   --spot-shadow: 0 2px 10px rgba(20, 38, 74, 0.06);
 }
 .bunsen-official-text { font-family: var(--font-official-serif); }
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0.5rem;
+  z-index: 1100;
+  padding: 0.55rem 0.9rem;
+  border-radius: 0.5rem;
+  background: var(--spot-blue);
+  color: #ffffff;
+  font-weight: 700;
+  text-decoration: none;
+}
+.skip-link:focus {
+  left: 0.75rem;
+  outline: 3px solid #3676e4;
+  outline-offset: 2px;
+}
 main.shell {
   max-width: 44rem;
   padding-block: 1.5rem max(4rem, calc(2rem + env(safe-area-inset-bottom)));

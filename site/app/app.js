@@ -66,6 +66,11 @@ import {
   PRESETS,
 } from './create-form.js';
 import {
+  buildRosterDeltaPayload,
+  extractMergeSource,
+  mergeVaultRosters,
+} from './roster-merge.js';
+import {
   downloadBlobFile,
   downloadText,
   ensureManifestPublished,
@@ -145,6 +150,13 @@ const TIME_WITH_SEC_FORMAT = new Intl.DateTimeFormat('ja-JP', {
 const AUTO_SYNC_INTERVAL_MS = 30_000;
 const lastSyncedAtByRoster = new Map();
 let syncInFlight = false;
+/** @type {{ rosterId: string | null, message: string, at: number } | null} */
+let lastSyncError = null;
+/** @type {string | null} */
+let networkBannerDismissedKey = null;
+let hadOfflineSession = false;
+/** @type {(() => Promise<void>) | null} */
+let networkRetryAction = null;
 let scanSessionCount = 0;
 let scanAudioCtx = null;
 
@@ -625,6 +637,199 @@ async function exportBackupFile() {
   toast('暗号化バックアップを保存しました', 'ok');
 }
 
+async function exportActiveRosterDelta() {
+  const rec = getActiveRecord();
+  if (!rec || !state.identity) return;
+  const pass = ($('manage-merge-pass')?.value || $('settings-backup-pass')?.value || '').trim();
+  if (!pass) throw new Error('差分ファイルの暗号化パスフレーズを入力してください。');
+  await vaultWrites.catch(() => {});
+  const payload = buildRosterDeltaPayload(state.identity.did, rec);
+  const envelope = await wrapVaultWithPassphrase(pass, JSON.stringify(payload));
+  const stamp = formatBackupFileStamp(new Date());
+  const shortId = rec.roster.roster_id.replace(/[^a-zA-Z0-9_-]/g, '').slice(-8) || 'roster';
+  downloadText(
+    `sorane-send-delta-${stamp}-${shortId}.json`,
+    JSON.stringify(envelope, null, 2),
+    'application/json',
+  );
+  if ($('manage-merge-pass')) $('manage-merge-pass').value = '';
+  toast('この受付の差分ファイル（鍵なし）を保存しました', 'ok');
+}
+
+/**
+ * @param {File} file
+ * @param {{ passInputId?: string, statusElId?: string, targetRosterId?: string }} [options]
+ */
+async function importMergeFile(file, { passInputId = 'settings-backup-pass', statusElId = 'settings-merge-status', targetRosterId } = {}) {
+  if (!state.identity?.did) {
+    throw new Error('先にこの端末のロックを解除してください。');
+  }
+  const envelope = JSON.parse(await file.text());
+  if (!envelope || envelope.schema !== 'sorane.send.wrapped-vault.v1') {
+    throw new Error('soraneSend の暗号化バックアップまたは差分ファイルではありません。');
+  }
+  const pass = envelope.kdf === 'pbkdf2-sha256'
+    ? (($(passInputId)?.value || $('settings-backup-pass')?.value || window.prompt('統合するファイルのパスフレーズを入力してください') || ''))
+    : undefined;
+  const session = await unlockEnvelope(envelope, pass);
+  const parsed = JSON.parse(await session.open());
+  const source = extractMergeSource(parsed);
+  if (source.ownerDid !== state.identity.did) {
+    throw new Error('別の運営者鍵で作成されたファイルのため統合できません（同じバックアップから運用した端末のファイルのみ統合できます）。');
+  }
+
+  const { rosters, summary } = await mergeVaultRosters(state.rosters, source.rosters, {
+    allowedSignerDids: [state.identity.did],
+    targetRosterId,
+  });
+
+  const changed = summary.addedRosters > 0 || summary.mergedRosters > 0 || summary.addedEvents > 0;
+  if (changed) {
+    state.rosters = rosters;
+    await saveState({ reportError: false });
+  }
+  if ($(passInputId)) $(passInputId).value = '';
+
+  const parts = [];
+  if (summary.addedRosters > 0) parts.push(`新規受付 ${summary.addedRosters} 件`);
+  if (summary.addedEvents > 0) parts.push(`記録 ${summary.addedEvents} 件を追加`);
+  if (summary.duplicateEvents > 0) parts.push(`既存重複 ${summary.duplicateEvents} 件をスキップ`);
+  if (summary.rejectedEvents > 0 || summary.rejectedRosters > 0) {
+    parts.push(`署名不一致 ${summary.rejectedEvents + summary.rejectedRosters} 件を除外`);
+  }
+  const summaryText = parts.length > 0
+    ? `統合完了: ${parts.join(' / ')}`
+    : '統合完了: 新しく追加された記録はありませんでした（最新状態です）';
+
+  const statusEl = $(statusElId);
+  if (statusEl) {
+    statusEl.textContent = summaryText;
+    statusEl.className = `merge-status-note small${summary.rejectedEvents > 0 || summary.rejectedRosters > 0 ? ' is-warn' : ''}`;
+  }
+
+  if (currentView === 'workspace') renderWorkspace();
+  else renderHome();
+  renderBackupStatus();
+  renderNetworkStatusBanner();
+  toast(summaryText, changed ? 'ok' : '');
+}
+
+async function publishPendingOfflineRosters() {
+  const pending = sortedRosters().filter((rec) => !rec.onlineForm?.id && rec.procedure?.form);
+  if (!pending.length) return;
+  const relayApi = getRelayApiBase(state.identity.relayUrl);
+  let published = 0;
+  let failed = 0;
+  for (const rec of pending) {
+    try {
+      const formDef = { ...rec.procedure.form, relay: relayApi };
+      const { signedFormToken, formSha256 } = await createSignedSpotFormV2(formDef, state.identity.signing);
+      await ensureManifestPublished(state.identity);
+      const id = await publishOnlineForm(relayApi, signedFormToken, state.identity.signing, state.identity.keyHash);
+      rec.onlineForm = { id, formSha256, publishedAt: Date.now() };
+      rec.organizerCode = await spotOrganizerCode(state.identity.did);
+      published += 1;
+    } catch {
+      failed += 1;
+    }
+  }
+  if (published > 0) {
+    await saveState({ reportError: false });
+    lastSyncError = null;
+  }
+  if (failed > 0) {
+    lastSyncError = {
+      rosterId: currentView === 'workspace' ? activeRosterId : null,
+      message: `${failed} 件の受付をオンライン公開できませんでした。接続を確認して再試行してください。`,
+      at: Date.now(),
+    };
+  }
+  if (currentView === 'workspace') renderWorkspace();
+  else renderHome();
+  renderNetworkStatusBanner();
+  if (published > 0) toast(`${published} 件の受付をオンライン公開しました`, 'ok');
+  else if (failed > 0) toast('オンライン公開に失敗しました', 'err');
+}
+
+function renderNetworkStatusBanner() {
+  const banner = $('network-status-banner');
+  if (!banner) return;
+  const retryBtn = $('btn-network-retry');
+  const dismissBtn = $('btn-network-dismiss');
+  networkRetryAction = null;
+
+  if (!state.identity) {
+    banner.classList.add('hidden');
+    return;
+  }
+
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (isOffline) {
+    hadOfflineSession = true;
+    banner.className = 'network-banner network-banner-offline';
+    $('network-banner-title').textContent = 'オフラインモードで動作中です';
+    $('network-banner-text').textContent = '代理登録・QR 読取・紙 QR 配給打刻・CSV 出力はそのまま利用できます。通信回復後に自動で同期を再開します。';
+    retryBtn.classList.add('hidden');
+    dismissBtn.classList.add('hidden');
+    return;
+  }
+
+  if (lastSyncError) {
+    const key = `err:${lastSyncError.at}`;
+    if (networkBannerDismissedKey !== key) {
+      banner.className = 'network-banner network-banner-error';
+      $('network-banner-title').textContent = 'リレーとの同期に失敗しました';
+      $('network-banner-text').textContent = lastSyncError.message;
+      retryBtn.textContent = '今すぐ再試行';
+      retryBtn.classList.remove('hidden');
+      dismissBtn.classList.remove('hidden');
+      const targetId = lastSyncError.rosterId;
+      networkRetryAction = async () => {
+        if (targetId && activeRosterId === targetId && currentView === 'workspace') {
+          await syncActiveRecord({ quiet: false });
+        } else {
+          await syncAllRecords();
+        }
+      };
+      return;
+    }
+  }
+
+  const unpublished = sortedRosters().filter((rec) => !rec.onlineForm?.id && rec.procedure?.form);
+  if (unpublished.length > 0 && (hadOfflineSession || (currentView === 'workspace' && !getActiveRecord()?.onlineForm?.id))) {
+    const key = `unpub:${unpublished.map((r) => r.roster.roster_id).join(',')}`;
+    if (networkBannerDismissedKey !== key) {
+      banner.className = 'network-banner network-banner-recovery';
+      $('network-banner-title').textContent = hadOfflineSession
+        ? `通信が回復しました（未公開の受付 ${unpublished.length} 件）`
+        : `オフライン作成の受付（${unpublished.length} 件）をオンライン公開できます`;
+      $('network-banner-text').textContent = 'オンライン公開すると回答用短縮 URL と自動同期が有効になります。';
+      retryBtn.textContent = 'オンライン公開する';
+      retryBtn.classList.remove('hidden');
+      dismissBtn.classList.remove('hidden');
+      networkRetryAction = publishPendingOfflineRosters;
+      return;
+    }
+  }
+
+  banner.classList.add('hidden');
+}
+
+async function handleOnlineRecovery() {
+  lastSyncError = null;
+  networkBannerDismissedKey = null;
+  renderNetworkStatusBanner();
+  if (!state.identity) return;
+  if (currentView === 'workspace') {
+    const rec = getActiveRecord();
+    if (rec?.onlineForm?.id) {
+      await syncActiveRecord({ quiet: false });
+    }
+  } else if (currentView === 'home' && sortedRosters().some((r) => r.onlineForm?.id)) {
+    await syncAllRecords();
+  }
+}
+
 // ============================================================================
 // Navigation & Views
 // ============================================================================
@@ -646,9 +851,10 @@ function showView(view) {
   else if (view === 'create') renderCreateView();
   else if (view === 'workspace') renderWorkspace();
   renderBackupStatus();
+  renderNetworkStatusBanner();
 }
 
-function setWorkspaceTab(tab) {
+function setWorkspaceTab(tab, { focus = false } = {}) {
   if (tab !== 'distribute') stopCamera();
   currentTab = tab;
   const tabs = [
@@ -660,7 +866,9 @@ function setWorkspaceTab(tab) {
     const active = key === tab;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.setAttribute('tabindex', active ? '0' : '-1');
     panel.classList.toggle('hidden', !active);
+    if (active && focus) btn.focus();
   }
 }
 
@@ -1839,9 +2047,18 @@ async function syncActiveRecord({ quiet = false } = {}) {
     const { added, errors } = await collectForRecord(rec);
     if (errors.length === 0) {
       lastSyncedAtByRoster.set(rec.roster.roster_id, Date.now());
+      lastSyncError = null;
+    } else {
+      lastSyncError = {
+        rosterId: rec.roster.roster_id,
+        message: 'リレーに接続できませんでした（オフライン時は QR 読取・代理登録をご利用ください）。',
+        at: Date.now(),
+      };
+      networkBannerDismissedKey = null;
     }
     updateLastSyncLabel(rec);
     renderWorkspace();
+    renderNetworkStatusBanner();
     if (added > 0) {
       toast(`${added} 件の新しい回答を受信・復号しました`, 'ok');
     } else if (!quiet) {
@@ -1852,6 +2069,13 @@ async function syncActiveRecord({ quiet = false } = {}) {
       }
     }
   } catch (err) {
+    lastSyncError = {
+      rosterId: rec.roster.roster_id,
+      message: err.message || '新着の取得に失敗しました。通信状況を確認して再試行してください。',
+      at: Date.now(),
+    };
+    networkBannerDismissedKey = null;
+    renderNetworkStatusBanner();
     if (!quiet) toast(err.message || '新着の取得に失敗しました', 'err');
   } finally {
     syncInFlight = false;
@@ -1862,16 +2086,37 @@ async function syncAllRecords() {
   const records = sortedRosters();
   if (!records.length) return;
   let totalAdded = 0;
+  let failedCount = 0;
   for (const rec of records) {
     try {
-      const { added } = await collectForRecord(rec);
+      const { added, errors } = await collectForRecord(rec);
       totalAdded += added;
+      if (errors.length > 0) failedCount += 1;
+      else lastSyncedAtByRoster.set(rec.roster.roster_id, Date.now());
     } catch {
-      // continue checking other intakes
+      failedCount += 1;
     }
   }
+  if (failedCount > 0) {
+    lastSyncError = {
+      rosterId: null,
+      message: `${failedCount} 件の受付でリレーに接続できませんでした。接続を確認して再試行してください。`,
+      at: Date.now(),
+    };
+    networkBannerDismissedKey = null;
+  } else {
+    lastSyncError = null;
+  }
   renderHome();
-  toast(totalAdded > 0 ? `合計 ${totalAdded} 件の新しい回答を受信しました` : '新しい回答はありませんでした', totalAdded > 0 ? 'ok' : '');
+  renderNetworkStatusBanner();
+  toast(
+    totalAdded > 0
+      ? `合計 ${totalAdded} 件の新しい回答を受信しました`
+      : failedCount > 0
+        ? '一部の受付でリレーに接続できませんでした'
+        : '新しい回答はありませんでした',
+    totalAdded > 0 ? 'ok' : failedCount > 0 ? 'err' : '',
+  );
 }
 
 async function ingestOfflineToken(rawToken) {
@@ -2105,9 +2350,51 @@ function bindEvents() {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) void maybeAutoSyncActiveRecord();
   });
+  window.addEventListener('offline', () => {
+    hadOfflineSession = true;
+    networkBannerDismissedKey = null;
+    renderNetworkStatusBanner();
+  });
+  window.addEventListener('online', () => {
+    void handleOnlineRecovery();
+  });
+  $('btn-network-retry').addEventListener('click', async () => {
+    if (!networkRetryAction) return;
+    const btn = $('btn-network-retry');
+    btn.disabled = true;
+    try {
+      await networkRetryAction();
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('btn-network-dismiss').addEventListener('click', () => {
+    if (lastSyncError) {
+      networkBannerDismissedKey = `err:${lastSyncError.at}`;
+    } else {
+      const unpublished = sortedRosters().filter((rec) => !rec.onlineForm?.id && rec.procedure?.form);
+      networkBannerDismissedKey = `unpub:${unpublished.map((r) => r.roster.roster_id).join(',')}`;
+    }
+    renderNetworkStatusBanner();
+  });
   $('tab-distribute').addEventListener('click', () => setWorkspaceTab('distribute'));
   $('tab-responses').addEventListener('click', () => setWorkspaceTab('responses'));
   $('tab-manage').addEventListener('click', () => setWorkspaceTab('manage'));
+  const tabOrder = ['distribute', 'responses', 'manage'];
+  document.querySelector('.ws-tabs')?.addEventListener('keydown', (e) => {
+    const keyEvent = /** @type {KeyboardEvent} */ (e);
+    const idx = tabOrder.indexOf(currentTab);
+    if (idx < 0) return;
+    let nextIdx = -1;
+    if (keyEvent.key === 'ArrowRight') nextIdx = (idx + 1) % tabOrder.length;
+    else if (keyEvent.key === 'ArrowLeft') nextIdx = (idx + tabOrder.length - 1) % tabOrder.length;
+    else if (keyEvent.key === 'Home') nextIdx = 0;
+    else if (keyEvent.key === 'End') nextIdx = tabOrder.length - 1;
+    if (nextIdx >= 0) {
+      keyEvent.preventDefault();
+      setWorkspaceTab(tabOrder[nextIdx], { focus: true });
+    }
+  });
 
   // Distribute Tab
   $('btn-ws-copy-url').addEventListener('click', () => copyToClipboard($('ws-share-url').value, '回答用 URL をコピーしました'));
@@ -2189,6 +2476,27 @@ function bindEvents() {
   // Manage Tab
   $('btn-manage-renew').addEventListener('click', republishOnlineLink);
   $('btn-manage-open-backup').addEventListener('click', () => openSettingsModal({ focusBackup: true }));
+  $('btn-manage-export-delta').addEventListener('click', async () => {
+    try {
+      await exportActiveRosterDelta();
+    } catch (err) {
+      toast(err.message || '差分ファイルの書き出しに失敗しました', 'err');
+    }
+  });
+  $('input-manage-merge').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      await importMergeFile(file, {
+        passInputId: 'manage-merge-pass',
+        statusElId: 'manage-merge-status',
+        targetRosterId: activeRosterId || undefined,
+      });
+    } catch (err) {
+      toast(err.message || '統合に失敗しました', 'err');
+    }
+  });
   $('btn-manage-export-md').addEventListener('click', () => {
     const rec = getActiveRecord();
     if (!rec?.procedure?.source) {
@@ -2225,6 +2533,19 @@ function bindEvents() {
       await exportBackupFile();
     } catch (err) {
       toast(err.message || 'バックアップの保存に失敗しました', 'err');
+    }
+  });
+  $('input-settings-merge').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      await importMergeFile(file, {
+        passInputId: 'settings-backup-pass',
+        statusElId: 'settings-merge-status',
+      });
+    } catch (err) {
+      toast(err.message || '統合に失敗しました', 'err');
     }
   });
   $('input-settings-import').addEventListener('change', async (e) => {
