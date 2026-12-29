@@ -12,6 +12,7 @@ import {
 import {
   createPasskeyWithPrf,
   DEFAULT_PUBLIC_RELAY_URL,
+  unlockVaultSession,
   wrapVaultWithPassphrase,
   wrapVaultWithPrfSecret,
 } from './protocol/findability.js';
