@@ -12,6 +12,7 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
     readFile(new URL('../site/app/app.js', import.meta.url), 'utf8'),
     readFile(new URL('../site/app/attachments.js', import.meta.url), 'utf8'),
     readFile(new URL('../site/app/create-form.js', import.meta.url), 'utf8'),
+    readFile(new URL('../site/app/roster-merge.js', import.meta.url), 'utf8'),
     readFile(new URL('../site/app/shared-utils.js', import.meta.url), 'utf8'),
   ])).join('\n');
   const swJs = await readFile(new URL('../site/app/sw.js', import.meta.url), 'utf8');
@@ -37,6 +38,13 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
   assert.match(html, /id="ws-qr-print-header"/);
   assert.match(html, /id="ws-qr-print-footer"/);
   assert.match(html, /id="backup-reminder-banner"/);
+  assert.match(html, /id="network-status-banner"/);
+  assert.match(html, /id="btn-manage-export-delta"/);
+  assert.match(html, /id="input-manage-merge"/);
+  assert.match(html, /id="input-settings-merge"/);
+  assert.match(html, /class="skip-link" href="#main-content"/);
+  assert.match(html, /id="ws-filter-search"[^>]*aria-label=/);
+  assert.doesNotMatch(html, /role="radiogroup"/);
   assert.match(html, /class="handoff-steps"/);
   assert.match(html, /data-pass-print-size="thermal-58"/);
   assert.match(css, /@media print[\s\S]*body\.printing-qr/);

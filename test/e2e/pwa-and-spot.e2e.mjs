@@ -1160,5 +1160,485 @@ test('Real browser E2E: /app/ passkey PRF unlock, encrypted backup restore on fr
   }
 });
 
+test('Real browser E2E: /app/ multi-device lossless roster merge (key-free delta) and offline-to-online recovery UX', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chromium/Chrome binary found (set CHROME_BIN to run browser E2E)');
+    return;
+  }
+  assert.ok(existsSync(join(DIST_DIR, 'app', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
+
+  const relayStore = createMemoryDeliveryRelayStore();
+  const onlineForms = createMemoryOnlineFormStore();
+  const blobStore = createMemoryBlobStore();
+  const relayHandler = (webReq) => dispatchDeliveryRelay(webReq, relayStore, { onlineForms, blobStore });
+  let relayAvailable = false;
+
+  const { server, origin } = await startStaticServer({ relayHandler });
+  const cdp = await launchChromeCdp(chromeBin);
+  const exceptions = [];
+  const failedLocalAssets = [];
+
+  try {
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Fetch.enable', {
+      patterns: [{ urlPattern: 'https://send.sorane.dev/api/*', requestStage: 'Request' }],
+    });
+    cdp.on('Fetch.requestPaused', async (params) => {
+      if (!relayAvailable) {
+        await cdp.send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'InternetDisconnected' }).catch(() => {});
+        return;
+      }
+      try {
+        const reqUrl = params.request.url;
+        const method = params.request.method || 'GET';
+        if (method === 'OPTIONS') {
+          await cdp.send('Fetch.fulfillRequest', {
+            requestId: params.requestId,
+            responseCode: 204,
+            responseHeaders: [
+              { name: 'access-control-allow-origin', value: '*' },
+              { name: 'access-control-allow-methods', value: 'GET, POST, PUT, DELETE, OPTIONS' },
+              { name: 'access-control-allow-headers', value: '*, authorization, content-type, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-subkey' },
+            ],
+          });
+          return;
+        }
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(params.request.headers || {})) {
+          if (typeof v === 'string') headers.set(k, v);
+        }
+        const body = ['GET', 'HEAD'].includes(method) ? undefined : params.request.postData;
+        const webReq = new Request(reqUrl, { method, headers, body });
+        const webRes = await relayHandler(webReq);
+        const bodyBuf = Buffer.from(await webRes.arrayBuffer());
+        const responseHeaders = [
+          { name: 'access-control-allow-origin', value: '*' },
+          { name: 'access-control-allow-headers', value: '*, authorization, content-type, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-subkey' },
+        ];
+        webRes.headers.forEach((val, key) => {
+          if (!key.toLowerCase().startsWith('access-control-')) responseHeaders.push({ name: key, value: val });
+        });
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: params.requestId,
+          responseCode: webRes.status,
+          responseHeaders,
+          ...(bodyBuf.length > 0 ? { body: bodyBuf.toString('base64') } : {}),
+        });
+      } catch {
+        await cdp.send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'Failed' }).catch(() => {});
+      }
+    });
+
+    cdp.on('Runtime.exceptionThrown', (params) => {
+      exceptions.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'unknown');
+    });
+    cdp.on('Network.responseReceived', (params) => {
+      if (params.response.url.startsWith(origin) && params.response.status >= 400) {
+        failedLocalAssets.push(`${params.response.status} ${params.response.url}`);
+      }
+    });
+
+    // 1. Terminal A: onboard offline, create shelter ledger (offline mode), register Evacuee 1, export initial backup
+    await cdp.send('Page.navigate', { url: `${origin}/app/` });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('form-onboard-create').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('onboard-name').value = '避難所 端末A';
+      document.getElementById('onboard-passphrase').value = 'merge-e2e-passphrase-1234';
+      document.getElementById('form-onboard-create').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden')`);
+    await cdp.evaluate(`document.querySelector('[data-start-preset="shelter"]').click()`);
+    await cdp.waitFor(`!document.getElementById('view-create').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('create-title').value = '複数端末統合 避難所台帳';
+      document.getElementById('form-create-intake').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('view-workspace').classList.contains('hidden') && document.getElementById('ws-pub-badge').textContent.includes('オフライン')`);
+
+    await cdp.evaluate(`
+      document.getElementById('proxy-name').value = '共通 太郎';
+      document.getElementById('form-shelter-proxy').requestSubmit();
+    `);
+    await cdp.waitFor(`document.getElementById('modal-evac-pass').open`);
+    await cdp.evaluate(`document.getElementById('modal-evac-pass').close()`);
+
+    // Export initial shared backup from Terminal A
+    await cdp.evaluate(`document.getElementById('btn-top-settings').click()`);
+    await cdp.waitFor(`document.getElementById('modal-settings').open`);
+    await cdp.evaluate(`
+      window.__exportedBlobs = [];
+      const origCreate = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (blob) => {
+        window.__exportedBlobs.push(blob);
+        return origCreate(blob);
+      };
+      document.getElementById('settings-backup-pass').value = 'shared-handoff-pass-1234';
+      document.getElementById('btn-settings-export').click();
+    `);
+    await cdp.waitFor(`window.__exportedBlobs.length === 1`);
+    const baseBackupJson = await cdp.evaluate(`window.__exportedBlobs[0].text()`);
+    await cdp.evaluate(`document.getElementById('modal-settings').close()`);
+
+    // Terminal A registers Evacuee A while Terminal B works offline in parallel
+    await cdp.evaluate(`
+      document.getElementById('proxy-name').value = '正門 二郎';
+      document.getElementById('form-shelter-proxy').requestSubmit();
+    `);
+    await cdp.waitFor(`document.getElementById('modal-evac-pass').open`);
+    await cdp.evaluate(`document.getElementById('modal-evac-pass').close()`);
+
+    // Export Terminal A's updated full backup so we can reload Terminal A cleanly later
+    await cdp.evaluate(`document.getElementById('btn-top-settings').click()`);
+    await cdp.waitFor(`document.getElementById('modal-settings').open`);
+    await cdp.evaluate(`
+      document.getElementById('settings-backup-pass').value = 'shared-handoff-pass-1234';
+      document.getElementById('btn-settings-export').click();
+    `);
+    await cdp.waitFor(`window.__exportedBlobs.length === 2`);
+    const termABackupJson = await cdp.evaluate(`window.__exportedBlobs[1].text()`);
+    await cdp.evaluate(`document.getElementById('modal-settings').close()`);
+
+    // 2. Simulate Terminal B: wipe DB, restore baseBackupJson, register Evacuee B, export key-free delta
+    await cdp.evaluate(`
+      new Promise((resolve) => {
+        localStorage.clear();
+        const req = indexedDB.deleteDatabase('sorane-send-vault');
+        req.onsuccess = req.onerror = req.onblocked = () => resolve(true);
+      })
+    `);
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('form-onboard-create').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      window.prompt = () => 'shared-handoff-pass-1234';
+      const file = new File([${JSON.stringify(baseBackupJson)}], 'base-backup.json', { type: 'application/json' });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const input = document.getElementById('input-onboard-import');
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden') && document.getElementById('home-intake-list').textContent.includes('複数端末統合 避難所台帳')`);
+    await cdp.evaluate(`document.querySelector('#home-intake-list button.primary').click()`);
+    await cdp.waitFor(`!document.getElementById('view-workspace').classList.contains('hidden')`);
+    await cdp.evaluate(`document.getElementById('tab-distribute').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-distribute').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('proxy-name').value = '配給 花子';
+      document.getElementById('form-shelter-proxy').requestSubmit();
+    `);
+    await cdp.waitFor(`document.getElementById('modal-evac-pass').open`);
+    await cdp.evaluate(`document.getElementById('modal-evac-pass').close()`);
+
+    // Export key-free single-roster delta from Terminal B (Tab 3: Manage)
+    await cdp.evaluate(`document.getElementById('tab-manage').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-manage').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      window.__deltaBlobs = [];
+      const origCreate = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (blob) => {
+        window.__deltaBlobs.push(blob);
+        return origCreate(blob);
+      };
+      document.getElementById('manage-merge-pass').value = 'delta-transfer-pass-1234';
+      document.getElementById('btn-manage-export-delta').click();
+    `);
+    await cdp.waitFor(`window.__deltaBlobs.length === 1`);
+    const termBDeltaJson = await cdp.evaluate(`window.__deltaBlobs[0].text()`);
+
+    // 3. Return to Terminal A state, merge Terminal B's key-free delta, verify lossless 3-evacuee union
+    await cdp.evaluate(`
+      new Promise((resolve) => {
+        localStorage.clear();
+        const req = indexedDB.deleteDatabase('sorane-send-vault');
+        req.onsuccess = req.onerror = req.onblocked = () => resolve(true);
+      })
+    `);
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('form-onboard-create').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      window.prompt = () => 'shared-handoff-pass-1234';
+      const file = new File([${JSON.stringify(termABackupJson)}], 'term-a.json', { type: 'application/json' });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const input = document.getElementById('input-onboard-import');
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden')`);
+    await cdp.evaluate(`document.querySelector('#home-intake-list button.primary').click()`);
+    await cdp.waitFor(`!document.getElementById('view-workspace').classList.contains('hidden') && document.getElementById('tab-responses-count').textContent.trim() === '2'`);
+
+    // Merge Terminal B's delta in Tab 3: Manage
+    await cdp.evaluate(`document.getElementById('tab-manage').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-manage').classList.contains('hidden')`);
+    await cdp.evaluate(`(() => {
+      document.getElementById('manage-merge-pass').value = 'delta-transfer-pass-1234';
+      const file = new File([${JSON.stringify(termBDeltaJson)}], 'term-b-delta.json', { type: 'application/json' });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const input = document.getElementById('input-manage-merge');
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await cdp.waitFor(`document.getElementById('tab-responses-count').textContent.trim() === '3' && !document.getElementById('manage-merge-status').classList.contains('hidden')`);
+    const mergeStatus = await cdp.evaluate(`document.getElementById('manage-merge-status').textContent`);
+    assert.match(mergeStatus, /記録 1 件を追加/);
+    assert.match(mergeStatus, /既存重複 1 件をスキップ/);
+
+    await cdp.evaluate(`document.getElementById('tab-responses').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-responses').classList.contains('hidden')`);
+    const mergedTableText = await cdp.evaluate(`document.getElementById('ws-entries-tbody').textContent`);
+    assert.ok(mergedTableText.includes('共通 太郎'));
+    assert.ok(mergedTableText.includes('正門 二郎'));
+    assert.ok(mergedTableText.includes('配給 花子'));
+
+    // 4. Offline -> Online recovery banner & one-click publish of offline-created ledger
+    await cdp.send('Network.emulateNetworkConditions', {
+      offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0,
+    });
+    await cdp.evaluate(`window.dispatchEvent(new Event('offline'))`);
+    await cdp.waitFor(`!document.getElementById('network-status-banner').classList.contains('hidden') && document.getElementById('network-banner-title').textContent.includes('オフライン')`);
+
+    relayAvailable = true;
+    await cdp.send('Network.emulateNetworkConditions', {
+      offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1,
+    });
+    await cdp.evaluate(`window.dispatchEvent(new Event('online'))`);
+    await cdp.waitFor(`document.getElementById('network-banner-title').textContent.includes('通信が回復しました') && !document.getElementById('btn-network-retry').classList.contains('hidden')`);
+
+    await cdp.evaluate(`document.getElementById('btn-network-retry').click()`);
+    await cdp.waitFor(`document.getElementById('ws-pub-badge').textContent.includes('オンライン公開中') && document.getElementById('network-status-banner').classList.contains('hidden')`);
+
+    assert.deepEqual(failedLocalAssets, [], `Unexpected HTTP >= 400 local asset responses: ${failedLocalAssets.join(', ')}`);
+    assert.deepEqual(exceptions, [], `Unexpected browser JS exceptions: ${exceptions.join('; ')}`);
+  } finally {
+    await cdp.close();
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
+test('Real browser E2E: WCAG 2.1 AA automated accessibility audit across /app/ and /spot/', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chromium/Chrome binary found (set CHROME_BIN to run browser E2E)');
+    return;
+  }
+  assert.ok(existsSync(join(DIST_DIR, 'app', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
+  assert.ok(existsSync(join(DIST_DIR, 'spot', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
+
+  const { server, origin } = await startStaticServer();
+  const cdp = await launchChromeCdp(chromeBin);
+  const exceptions = [];
+
+  const auditScript = `(() => {
+    const issues = [];
+    const isVisible = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+        if (cur.hidden || cur.classList?.contains('hidden')) return false;
+        if (cur.tagName === 'DIALOG' && !cur.open) return false;
+        if (cur.tagName === 'DETAILS' && !cur.open && !el.closest('summary')) return false;
+        const st = getComputedStyle(cur);
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    const parseRgba = (str) => {
+      const m = String(str || '').match(/rgba?\\((\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?)(?:,\\s*(\\d+(?:\\.\\d+)?))?\\)/);
+      if (!m) return null;
+      return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+    };
+    const compositeOver = (fg, bg) => ({
+      r: fg.r * fg.a + bg.r * (1 - fg.a),
+      g: fg.g * fg.a + bg.g * (1 - fg.a),
+      b: fg.b * fg.a + bg.b * (1 - fg.a),
+      a: 1,
+    });
+    const effectiveBg = (el) => {
+      const stack = [];
+      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+        const c = parseRgba(getComputedStyle(cur).backgroundColor);
+        if (c && c.a > 0) stack.push(c);
+      }
+      let bg = { r: 255, g: 255, b: 255, a: 1 };
+      for (let i = stack.length - 1; i >= 0; i--) bg = compositeOver(stack[i], bg);
+      return bg;
+    };
+    const luminance = ({ r, g, b }) => {
+      const ch = [r, g, b].map((v) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+    };
+    const contrastRatio = (fg, bg) => {
+      const l1 = luminance(fg);
+      const l2 = luminance(bg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    if (!document.documentElement.lang) issues.push('Missing html[lang]');
+    const skip = document.querySelector('a.skip-link[href^="#"]');
+    if (!skip) {
+      issues.push('Missing skip-link anchor');
+    } else {
+      const targetId = skip.getAttribute('href').slice(1);
+      if (!document.getElementById(targetId)) issues.push('Skip-link target #' + targetId + ' missing');
+    }
+
+    // Accessible names on all visible form controls
+    for (const ctrl of document.querySelectorAll('input:not([type="hidden"]), select, textarea')) {
+      if (!isVisible(ctrl)) continue;
+      const ariaLabel = ctrl.getAttribute('aria-label')?.trim() || ctrl.getAttribute('aria-labelledby')?.trim() || ctrl.getAttribute('title')?.trim();
+      const hasForLabel = ctrl.id && document.querySelector('label[for="' + CSS.escape(ctrl.id) + '"]');
+      const hasParentLabel = Boolean(ctrl.closest('label'));
+      if (!ariaLabel && !hasForLabel && !hasParentLabel) {
+        issues.push('Unlabeled form control: ' + ctrl.tagName + '#' + (ctrl.id || '(no-id)'));
+      }
+    }
+
+    // Accessible names on all visible buttons and links
+    for (const el of document.querySelectorAll('button, a[href]')) {
+      if (!isVisible(el)) continue;
+      const label = (el.getAttribute('aria-label') || el.textContent || '').trim();
+      if (!label) issues.push('Unlabeled interactive element: ' + el.tagName + '#' + (el.id || '(no-id)'));
+    }
+
+    // ARIA role/attribute conformance
+    for (const rg of document.querySelectorAll('[role="radiogroup"]')) {
+      if (rg.querySelector('[aria-pressed]')) {
+        issues.push('Invalid ARIA: aria-pressed button inside role="radiogroup"');
+      }
+    }
+    for (const tab of document.querySelectorAll('[role="tab"]')) {
+      if (!tab.hasAttribute('aria-selected') || !tab.hasAttribute('aria-controls')) {
+        issues.push('Incomplete role="tab" ARIA attributes on #' + tab.id);
+      }
+    }
+
+    // WCAG 2.1 AA contrast check on visible text-bearing elements
+    const contrastCandidates = document.querySelectorAll('h1, h2, h3, p, button, a, label, th, td, strong, .pill, .badge, .hint, .scenario-badge');
+    for (const el of contrastCandidates) {
+      if (!isVisible(el) || el.classList.contains('skip-link')) continue;
+      const directText = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent.trim()).join('');
+      if (!directText) continue;
+      const st = getComputedStyle(el);
+      if (Number(st.opacity) < 1 || el.disabled) continue;
+      const fgRaw = parseRgba(st.color);
+      if (!fgRaw) continue;
+      const bg = effectiveBg(el);
+      const fg = compositeOver(fgRaw, bg);
+      const ratio = contrastRatio(fg, bg);
+      const fontSizePx = parseFloat(st.fontSize) || 16;
+      const fontWeight = parseInt(st.fontWeight, 10) || 400;
+      const isLarge = fontSizePx >= 24 || (fontSizePx >= 18.66 && fontWeight >= 700);
+      const minRatio = isLarge ? 3.0 : 4.5;
+      if (ratio < minRatio) {
+        issues.push('Low contrast (' + ratio.toFixed(2) + ' < ' + minRatio + ') on ' + el.tagName + '#' + (el.id || el.className) + ' "' + directText.slice(0, 24) + '"');
+      }
+    }
+
+    return issues;
+  })()`;
+
+  try {
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    cdp.on('Runtime.exceptionThrown', (params) => {
+      exceptions.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'unknown');
+    });
+
+    // 1. Audit /app/ onboarding screen
+    await cdp.send('Page.navigate', { url: `${origin}/app/` });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('view-onboarding').classList.contains('hidden')`);
+    assert.deepEqual(await cdp.evaluate(auditScript), [], 'WCAG 2.1 AA issues on /app/ onboarding');
+
+    // 2. Onboard and audit Home screen
+    await cdp.evaluate(`
+      document.getElementById('onboard-name').value = 'WCAG 監査窓口';
+      document.getElementById('onboard-passphrase').value = 'wcag-audit-passphrase-1234';
+      document.getElementById('form-onboard-create').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden')`);
+    assert.deepEqual(await cdp.evaluate(auditScript), [], 'WCAG 2.1 AA issues on /app/ home');
+
+    // 3. Audit Create screen
+    await cdp.evaluate(`document.querySelector('[data-start-preset="shelter"]').click()`);
+    await cdp.waitFor(`!document.getElementById('view-create').classList.contains('hidden')`);
+    assert.deepEqual(await cdp.evaluate(auditScript), [], 'WCAG 2.1 AA issues on /app/ create view');
+
+    // 4. Create ledger and audit Workspace tabs + WAI-ARIA keyboard navigation
+    await cdp.evaluate(`
+      document.getElementById('create-title').value = 'WCAG 検証台帳';
+      document.getElementById('form-create-intake').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('view-workspace').classList.contains('hidden')`);
+    assert.deepEqual(await cdp.evaluate(auditScript), [], 'WCAG 2.1 AA issues on /app/ workspace distribute tab');
+
+    // Keyboard tab navigation (ArrowRight -> responses, ArrowRight -> manage, Home -> distribute)
+    const navResult = await cdp.evaluate(`(() => {
+      const dist = document.getElementById('tab-distribute');
+      dist.focus();
+      dist.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      const afterFirst = {
+        activeId: document.activeElement?.id,
+        selected: document.getElementById('tab-responses').getAttribute('aria-selected'),
+        tabIndex: document.getElementById('tab-responses').getAttribute('tabindex'),
+      };
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      const afterSecond = {
+        activeId: document.activeElement?.id,
+        selected: document.getElementById('tab-manage').getAttribute('aria-selected'),
+      };
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+      const afterHome = {
+        activeId: document.activeElement?.id,
+        selected: document.getElementById('tab-distribute').getAttribute('aria-selected'),
+      };
+      return { afterFirst, afterSecond, afterHome };
+    })()`);
+    assert.equal(navResult.afterFirst.activeId, 'tab-responses');
+    assert.equal(navResult.afterFirst.selected, 'true');
+    assert.equal(navResult.afterFirst.tabIndex, '0');
+    assert.equal(navResult.afterSecond.activeId, 'tab-manage');
+    assert.equal(navResult.afterSecond.selected, 'true');
+    assert.equal(navResult.afterHome.activeId, 'tab-distribute');
+    assert.equal(navResult.afterHome.selected, 'true');
+
+    // Audit Responses tab and Manage tab
+    await cdp.evaluate(`document.getElementById('tab-responses').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-responses').classList.contains('hidden')`);
+    assert.deepEqual(await cdp.evaluate(auditScript), [], 'WCAG 2.1 AA issues on /app/ workspace responses tab');
+
+    await cdp.evaluate(`document.getElementById('tab-manage').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-manage').classList.contains('hidden')`);
+    assert.deepEqual(await cdp.evaluate(auditScript), [], 'WCAG 2.1 AA issues on /app/ workspace manage tab');
+
+    // Audit Settings modal
+    await cdp.evaluate(`document.getElementById('btn-top-settings').click()`);
+    await cdp.waitFor(`document.getElementById('modal-settings').open`);
+    assert.deepEqual(await cdp.evaluate(auditScript), [], 'WCAG 2.1 AA issues on /app/ settings modal');
+    await cdp.evaluate(`document.getElementById('modal-settings').close()`);
+
+    // 5. Audit /spot/ intake page
+    await cdp.send('Page.navigate', { url: `${origin}/spot/` });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('invitation-panel').hidden`);
+    assert.deepEqual(await cdp.evaluate(auditScript), [], 'WCAG 2.1 AA issues on /spot/ invitation page');
+
+    assert.deepEqual(exceptions, [], `Unexpected browser JS exceptions: ${exceptions.join('; ')}`);
+  } finally {
+    await cdp.close();
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
+
 
 
