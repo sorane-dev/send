@@ -14,6 +14,16 @@ test('release readiness check verifies cross-stack version alignment and require
   assert.equal(result.versions['Cargo.toml (workspace.package)'], result.expectedVersion);
   assert.equal(result.versions['mcp/catalog.ts (SERVER_INFO)'], result.expectedVersion);
   assert.equal(result.versions['mcp/server.json'], result.expectedVersion);
+
+  const matchingTag = checkReleaseReadiness(undefined, { tag: `v${result.expectedVersion}` });
+  assert.equal(matchingTag.ok, true, `Matching tag failed: ${matchingTag.errors.join('; ')}`);
+
+  const prereleaseTag = checkReleaseReadiness(undefined, { tag: `v${result.expectedVersion}-rc.1` });
+  assert.equal(prereleaseTag.ok, true, `Prerelease tag failed: ${prereleaseTag.errors.join('; ')}`);
+
+  const mismatchedTag = checkReleaseReadiness(undefined, { tag: 'v9.9.9' });
+  assert.equal(mismatchedTag.ok, false);
+  assert.ok(mismatchedTag.errors.some((e) => e.includes('v9.9.9')));
 });
 
 test('operational readiness drills pass (concurrent PQC load, rotation/revocation Fire Drill, SQLite recovery, streaming multipart)', async () => {

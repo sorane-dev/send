@@ -13,10 +13,11 @@ function extractSemverCore(version) {
   return m ? m[1] : null;
 }
 
-export function checkReleaseReadiness(repoRoot = rootDir) {
+export function checkReleaseReadiness(repoRoot = rootDir, options = {}) {
   const errors = [];
   const warnings = [];
   const versions = {};
+  const releaseTag = typeof options.tag === 'string' && options.tag.trim() ? options.tag.trim() : null;
 
   const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
   const expectedVersion = String(pkg.version || '').trim();
@@ -24,6 +25,20 @@ export function checkReleaseReadiness(repoRoot = rootDir) {
     errors.push(`package.json has invalid SemVer version: "${expectedVersion}"`);
   }
   versions['package.json'] = expectedVersion;
+
+  if (releaseTag) {
+    versions['git tag'] = releaseTag;
+    const tagNoV = releaseTag.replace(/^v/, '');
+    const tagCore = extractSemverCore(tagNoV);
+    const expectedCore = extractSemverCore(expectedVersion);
+    if (!releaseTag.startsWith('v') || !tagCore) {
+      errors.push(`Release tag (${releaseTag}) must follow vX.Y.Z[-prerelease] format`);
+    } else if (tagCore !== expectedCore) {
+      errors.push(`Release tag (${releaseTag}) core SemVer (${tagCore}) != package.json (${expectedVersion})`);
+    } else if (!tagNoV.includes('-') && tagNoV !== expectedVersion) {
+      errors.push(`Stable release tag (${releaseTag}) must exactly match package.json (${expectedVersion})`);
+    }
+  }
 
   // 1. Workspace Cargo.toml
   const cargoToml = readFileSync(join(repoRoot, 'Cargo.toml'), 'utf8');
@@ -104,7 +119,9 @@ export function checkReleaseReadiness(repoRoot = rootDir) {
     const core = extractSemverCore(expectedVersion);
     const hasVersionHeading = new RegExp(`^##\\s+\\[${core.replaceAll('.', '\\.')}\\]`, 'm').test(changelog);
     const hasUnreleasedHeading = /^##\s+\[Unreleased\]/m.test(changelog);
-    if (!hasVersionHeading && !hasUnreleasedHeading) {
+    if (releaseTag && !hasVersionHeading) {
+      errors.push(`CHANGELOG.md must contain ## [${core}] for release tag ${releaseTag}`);
+    } else if (!hasVersionHeading && !hasUnreleasedHeading) {
       errors.push(`CHANGELOG.md must contain ## [Unreleased] or ## [${core}]`);
     }
   }
@@ -126,6 +143,7 @@ export function checkReleaseReadiness(repoRoot = rootDir) {
   return {
     ok: errors.length === 0,
     expectedVersion,
+    releaseTag,
     versions,
     warnings,
     errors,
@@ -133,12 +151,15 @@ export function checkReleaseReadiness(repoRoot = rootDir) {
 }
 
 if (resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
-  const jsonOutput = process.argv.includes('--json');
-  const result = checkReleaseReadiness(rootDir);
+  const argv = process.argv.slice(2);
+  const jsonOutput = argv.includes('--json');
+  const tagIdx = argv.indexOf('--tag');
+  const tag = tagIdx >= 0 && argv[tagIdx + 1] ? argv[tagIdx + 1] : null;
+  const result = checkReleaseReadiness(rootDir, { tag });
   if (jsonOutput) {
     console.log(JSON.stringify(result, null, 2));
   } else {
-    console.log(`Release readiness check (target version: ${result.expectedVersion})`);
+    console.log(`Release readiness check (target version: ${result.expectedVersion}${tag ? `, tag: ${tag}` : ''})`);
     for (const [label, ver] of Object.entries(result.versions)) {
       console.log(`  - ${label}: ${ver}`);
     }

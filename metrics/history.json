@@ -331,39 +331,39 @@
   },
   {
     "date": "2026-12-29",
-    "commit": "7535bac",
+    "commit": "1c9b5f1",
     "code": {
-      "implementationLines": 160045,
-      "testLines": 78066,
-      "implementationFiles": 315,
-      "testFiles": 124,
+      "implementationLines": 162363,
+      "testLines": 78966,
+      "implementationFiles": 329,
+      "testFiles": 132,
       "byLanguage": {
         "go": {
           "implementationLines": 10356,
           "testLines": 8437
         },
         "javascript": {
-          "implementationLines": 27916,
-          "testLines": 39928
+          "implementationLines": 29730,
+          "testLines": 40757
         },
         "kotlin": {
-          "implementationLines": 11895,
-          "testLines": 1771
+          "implementationLines": 12047,
+          "testLines": 1831
         },
         "lean": {
           "implementationLines": 4859,
           "testLines": 0
         },
         "rust": {
-          "implementationLines": 40357,
-          "testLines": 26032
+          "implementationLines": 40356,
+          "testLines": 26043
         },
         "swift": {
           "implementationLines": 10890,
           "testLines": 1898
         },
         "typescript": {
-          "implementationLines": 53772,
+          "implementationLines": 54125,
           "testLines": 0
         }
       }
@@ -466,9 +466,9 @@
           "percent": 84.30011313380645
         },
         "regions": {
-          "covered": 34550,
+          "covered": 34551,
           "count": 42025,
-          "percent": 82.21296847114813
+          "percent": 82.21534800713863
         },
         "functions": {
           "covered": 2516,
@@ -477,21 +477,21 @@
         }
       },
       "typescript": {
-        "files": 128,
+        "files": 137,
         "lines": {
-          "covered": 52133,
-          "count": 61546,
-          "percent": 84.70574854580313
+          "covered": 53392,
+          "count": 62936,
+          "percent": 84.83538833100293
         },
         "branches": {
-          "covered": 13426,
-          "count": 17754,
-          "percent": 75.62239495324997
+          "covered": 13559,
+          "count": 17964,
+          "percent": 75.47873524827433
         },
         "functions": {
-          "covered": 2885,
-          "count": 3521,
-          "percent": 81.93694973019029
+          "covered": 2921,
+          "count": 3560,
+          "percent": 82.0505617977528
         }
       },
       "go": {

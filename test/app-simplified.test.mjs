@@ -12,6 +12,7 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
     readFile(new URL('../site/app/app.js', import.meta.url), 'utf8'),
     readFile(new URL('../site/app/attachments.js', import.meta.url), 'utf8'),
     readFile(new URL('../site/app/create-form.js', import.meta.url), 'utf8'),
+    readFile(new URL('../site/app/responses-ui.js', import.meta.url), 'utf8'),
     readFile(new URL('../site/app/roster-merge.js', import.meta.url), 'utf8'),
     readFile(new URL('../site/app/shared-utils.js', import.meta.url), 'utf8'),
   ])).join('\n');
@@ -68,8 +69,8 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
   assert.match(html, /id="ws-last-sync"/);
   assert.match(css, /@media print[\s\S]*body\.printing-list/);
   assert.match(css, /@media \(max-width: 44rem\)/);
-  assert.match(appJs, /checkin_id:/);
-  assert.match(appJs, /recorded_at:/);
+  assert.match(appModulesJs, /checkin_id:/);
+  assert.match(appModulesJs, /recorded_at:/);
   assert.doesNotMatch(appModulesJs, /checkin_kind:/);
 
   // Continuous scan UX & 390px mobile modal scrolling
