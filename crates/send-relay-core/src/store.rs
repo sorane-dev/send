@@ -551,7 +551,7 @@ impl RelayStore for MemoryRelayStore {
         Ok(self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .signals
             .get(&(issuer.into(), sub.into()))
             .copied())
@@ -564,7 +564,7 @@ impl RelayStore for MemoryRelayStore {
     ) -> Result<(), StoreError> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .signals
             .entry((issuer.into(), sub.into()))
             .and_modify(|old| *old = next.max(*old))
@@ -576,7 +576,10 @@ impl RelayStore for MemoryRelayStore {
         key_hash: &KeyHash,
         manifest: &EndpointManifest,
     ) -> Result<bool, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = st.manifests.get(key_hash)
             && manifest.seq <= existing.seq
         {
@@ -590,7 +593,13 @@ impl RelayStore for MemoryRelayStore {
         &self,
         key_hash: &KeyHash,
     ) -> Result<Option<EndpointManifest>, StoreError> {
-        Ok(self.state.lock().unwrap().manifests.get(key_hash).cloned())
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .manifests
+            .get(key_hash)
+            .cloned())
     }
 
     async fn put_challenge(
@@ -601,7 +610,7 @@ impl RelayStore for MemoryRelayStore {
     ) -> Result<(), StoreError> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .challenges
             .insert(nonce.to_owned(), (*bucket, expires_at));
         Ok(())
@@ -613,7 +622,10 @@ impl RelayStore for MemoryRelayStore {
         bucket: &KeyHash,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let valid = st
             .challenges
             .get(nonce)
@@ -630,7 +642,7 @@ impl RelayStore for MemoryRelayStore {
     ) -> Result<(), StoreError> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .sessions
             .insert(token.to_owned(), (did.clone(), *bucket, expires_at));
         Ok(())
@@ -641,7 +653,10 @@ impl RelayStore for MemoryRelayStore {
         token: &str,
         now_ms: u64,
     ) -> Result<Option<(DidJwk, KeyHash)>, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some((did, bucket, exp)) = st.sessions.get(token).cloned() else {
             return Ok(None);
         };
@@ -659,7 +674,7 @@ impl RelayStore for MemoryRelayStore {
     ) -> Result<(), StoreError> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .delegated_sessions
             .insert(token.to_owned(), record);
         Ok(())
@@ -670,7 +685,10 @@ impl RelayStore for MemoryRelayStore {
         token: &str,
         now_ms: u64,
     ) -> Result<Option<DelegatedSessionRecord>, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(rec) = st.delegated_sessions.get(token).cloned() else {
             return Ok(None);
         };
@@ -682,7 +700,11 @@ impl RelayStore for MemoryRelayStore {
     }
 
     async fn delete_delegated_session(&self, token: &str) -> Result<(), StoreError> {
-        self.state.lock().unwrap().delegated_sessions.remove(token);
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .delegated_sessions
+            .remove(token);
         Ok(())
     }
 
@@ -692,7 +714,10 @@ impl RelayStore for MemoryRelayStore {
         items: Vec<(EnvelopeId, Vec<u8>)>,
         now_ms: u64,
     ) -> Result<(Vec<EnvelopeId>, Vec<EnvelopeId>), StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let current_count = st
             .envelopes
             .values()
@@ -733,7 +758,10 @@ impl RelayStore for MemoryRelayStore {
         since_ms: u64,
         cursor: Option<(u64, EnvelopeId)>,
     ) -> Result<Vec<StoredEnvelope>, StoreError> {
-        let st = self.state.lock().unwrap();
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut out: Vec<_> = st
             .envelopes
             .values()
@@ -759,7 +787,7 @@ impl RelayStore for MemoryRelayStore {
         Ok(self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .envelopes
             .contains_key(&(*bucket, *envelope)))
     }
@@ -769,7 +797,10 @@ impl RelayStore for MemoryRelayStore {
         recipient_bucket: &KeyHash,
         ids: &[EnvelopeId],
     ) -> Result<Vec<EnvelopeId>, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut removed = Vec::new();
         for id in ids {
             if st.envelopes.remove(&(*recipient_bucket, *id)).is_some() {
@@ -780,7 +811,10 @@ impl RelayStore for MemoryRelayStore {
     }
 
     async fn count_inbox(&self, recipient_bucket: &KeyHash) -> Result<usize, StoreError> {
-        let st = self.state.lock().unwrap();
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(st
             .envelopes
             .values()
@@ -797,7 +831,10 @@ impl RelayStore for MemoryRelayStore {
         recipients: &[KeyHash],
         expires_at: Option<u64>,
     ) -> Result<BlobOutcome, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((existing_owner, rec_set, _, _)) = st.blobs.get_mut(blob_id) {
             if existing_owner != owner {
                 return Ok(BlobOutcome::Conflict);
@@ -825,7 +862,10 @@ impl RelayStore for MemoryRelayStore {
     }
 
     async fn get_blob_meta(&self, blob_id: &BlobId) -> Result<Option<BlobMeta>, StoreError> {
-        let st = self.state.lock().unwrap();
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(st
             .blobs
             .get(blob_id)
@@ -842,7 +882,10 @@ impl RelayStore for MemoryRelayStore {
         blob_id: &BlobId,
         caller: &KeyHash,
     ) -> Result<BlobAckOutcome, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some((owner, recs, size, _)) = st.blobs.get_mut(blob_id) else {
             return Ok(BlobAckOutcome::NotFound);
         };
@@ -887,7 +930,10 @@ impl RelayStore for MemoryRelayStore {
     }
 
     async fn delete_blob(&self, blob_id: &BlobId) -> Result<bool, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some((owner, _, size, _)) = st.blobs.remove(blob_id) else {
             return Ok(false);
         };
@@ -907,7 +953,10 @@ impl RelayStore for MemoryRelayStore {
     }
 
     async fn put_subscription(&self, sub: NotificationSubscription) -> Result<bool, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let bucket_map = st.subs.entry(sub.recipient_bucket).or_default();
         if !bucket_map.contains_key(&sub.subscription_id) && bucket_map.len() >= MAX_SUBS_PER_BUCKET
         {
@@ -924,7 +973,7 @@ impl RelayStore for MemoryRelayStore {
         Ok(self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .subs
             .get(bucket)
             .map(|m| m.values().cloned().collect())
@@ -936,7 +985,10 @@ impl RelayStore for MemoryRelayStore {
         bucket: &KeyHash,
         subscription_id: &str,
     ) -> Result<bool, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(bucket_map) = st.subs.get_mut(bucket) else {
             return Ok(false);
         };
@@ -953,7 +1005,10 @@ impl RelayStore for MemoryRelayStore {
         recipient_receipt: Option<DeliveryReceiptCredential>,
         updated_at: u64,
     ) -> Result<DeliveryReceiptRecord, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let existing = st.receipts.get(&(*envelope_id, recipient_bucket)).cloned();
         if existing.as_ref().is_some_and(|record| {
             record.recipient_bucket != recipient_bucket
@@ -1007,7 +1062,7 @@ impl RelayStore for MemoryRelayStore {
         Ok(self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .receipts
             .values()
             .filter(|record| {
@@ -1019,7 +1074,10 @@ impl RelayStore for MemoryRelayStore {
     }
 
     async fn bind_alias(&self, record: AliasBindingRecord) -> Result<AliasBindOutcome, StoreError> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = s.aliases.get(&record.alias_key)
             && !can_replace_alias(existing, &record)
         {
@@ -1036,7 +1094,10 @@ impl RelayStore for MemoryRelayStore {
         previous: &AliasBindingRecord,
         next: AliasBindingRecord,
     ) -> Result<bool, StoreError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if previous.alias_key != next.alias_key
             || state.aliases.get(&previous.alias_key) != Some(previous)
         {
@@ -1050,13 +1111,22 @@ impl RelayStore for MemoryRelayStore {
         &self,
         record: AliasBindingRecord,
     ) -> Result<AliasBindingRecord, StoreError> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         s.aliases.insert(record.alias_key.clone(), record.clone());
         Ok(record)
     }
 
     async fn get_alias(&self, alias_key: &str) -> Result<Option<AliasBindingRecord>, StoreError> {
-        Ok(self.state.lock().unwrap().aliases.get(alias_key).cloned())
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .aliases
+            .get(alias_key)
+            .cloned())
     }
 
     async fn delete_alias(
@@ -1064,7 +1134,10 @@ impl RelayStore for MemoryRelayStore {
         alias_key: &str,
         requester_did: &DidJwk,
     ) -> Result<AliasDeleteOutcome, StoreError> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(existing) = s.aliases.get(alias_key) else {
             return Ok(AliasDeleteOutcome::NotFound);
         };
@@ -1078,18 +1151,27 @@ impl RelayStore for MemoryRelayStore {
     async fn bind_account(&self, record: AccountBindingRecord) -> Result<(), StoreError> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .accounts
             .insert(record.subject.clone(), record);
         Ok(())
     }
 
     async fn get_account(&self, subject: &str) -> Result<Option<AccountBindingRecord>, StoreError> {
-        Ok(self.state.lock().unwrap().accounts.get(subject).cloned())
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accounts
+            .get(subject)
+            .cloned())
     }
 
     async fn put_storage_bucket(&self, record: StorageBucketRecord) -> Result<(), StoreError> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if record.is_default {
             for ((owner, _), existing) in s.storage_buckets.iter_mut() {
                 if owner == &record.owner {
@@ -1106,7 +1188,10 @@ impl RelayStore for MemoryRelayStore {
         &self,
         owner: &KeyHash,
     ) -> Result<Vec<StorageBucketRecord>, StoreError> {
-        let s = self.state.lock().unwrap();
+        let s = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut out: Vec<_> = s
             .storage_buckets
             .iter()
@@ -1125,7 +1210,7 @@ impl RelayStore for MemoryRelayStore {
         Ok(self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .storage_buckets
             .get(&(*owner, storage_id.to_owned()))
             .cloned())
@@ -1139,14 +1224,17 @@ impl RelayStore for MemoryRelayStore {
         Ok(self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .storage_buckets
             .remove(&(*owner, storage_id.to_owned()))
             .is_some())
     }
 
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if s.oid4vp_nonces.contains_key(nonce) {
             return Ok(false);
         }
@@ -1160,7 +1248,10 @@ impl RelayStore for MemoryRelayStore {
         expires_at_ms: u64,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if s.oid4vp_nonces.get(nonce).is_some_and(|&exp| exp > now_ms) {
             return Ok(false);
         }
@@ -1173,7 +1264,10 @@ impl RelayStore for MemoryRelayStore {
         mut record: DeliveryThreadRecord,
         initial_message: Option<DeliveryThreadMessage>,
     ) -> Result<ThreadCreateOutcome, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if st.threads.contains_key(&record.thread_id) {
             return Ok(ThreadCreateOutcome::Duplicate);
         }
@@ -1198,7 +1292,13 @@ impl RelayStore for MemoryRelayStore {
         &self,
         thread_id: &str,
     ) -> Result<Option<DeliveryThreadRecord>, StoreError> {
-        Ok(self.state.lock().unwrap().threads.get(thread_id).cloned())
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .threads
+            .get(thread_id)
+            .cloned())
     }
 
     async fn append_thread_message(
@@ -1207,7 +1307,10 @@ impl RelayStore for MemoryRelayStore {
         next_status: DeliveryThreadStatus,
         invite_bucket: Option<KeyHash>,
     ) -> Result<ThreadAppendOutcome, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(existing_thread) = st.threads.get(&message.thread_id).cloned() else {
             return Ok(ThreadAppendOutcome::NotFound);
         };
@@ -1256,7 +1359,10 @@ impl RelayStore for MemoryRelayStore {
         thread_id: &str,
         since_ms: u64,
     ) -> Result<Vec<DeliveryThreadMessage>, StoreError> {
-        let st = self.state.lock().unwrap();
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut out: Vec<_> = st
             .thread_messages
             .get(thread_id)
@@ -1280,7 +1386,10 @@ impl RelayStore for MemoryRelayStore {
         bucket: &KeyHash,
         status: Option<DeliveryThreadStatus>,
     ) -> Result<Vec<DeliveryThreadRecord>, StoreError> {
-        let st = self.state.lock().unwrap();
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut out: Vec<_> = st
             .threads
             .values()
@@ -1295,7 +1404,10 @@ impl RelayStore for MemoryRelayStore {
         &self,
         key_json_if_absent: &str,
     ) -> Result<String, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = &st.relay_signing_key {
             return Ok(existing.clone());
         }
@@ -1304,16 +1416,29 @@ impl RelayStore for MemoryRelayStore {
     }
 
     async fn put_blob_bytes(&self, blob_id: &BlobId, data: Vec<u8>) -> Result<(), StoreError> {
-        self.state.lock().unwrap().blob_data.insert(*blob_id, data);
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .blob_data
+            .insert(*blob_id, data);
         Ok(())
     }
 
     async fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(self.state.lock().unwrap().blob_data.get(blob_id).cloned())
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .blob_data
+            .get(blob_id)
+            .cloned())
     }
 
     async fn purge_expired(&self, now_ms: u64) -> Result<PurgeStats, StoreError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stats = PurgeStats::default();
 
         let prev_ch = st.challenges.len();
