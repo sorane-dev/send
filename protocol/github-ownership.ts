@@ -13,7 +13,18 @@ import {
   type DeliverySigningPrivateJwk,
   type DeliverySigningPublicJwk,
 } from './delivery-envelope.js';
-import type { RosterCredentialAttachmentValue } from './roster.js';
+
+/** Structurally compatible with `RosterCredentialAttachmentValue` without pulling DOM types into Worker builds. */
+export interface GitHubOwnershipAttachmentValue {
+  kind: 'credential_presentation';
+  format: 'dc+sd-jwt';
+  label?: string;
+  vct: string;
+  disclosed_claims: Record<string, string | number | boolean>;
+  presentation_token: string;
+  presented_at: number;
+  sha256: string;
+}
 
 export const GITHUB_OWNERSHIP_SCHEMA = 'sorane.github.ownership.v1';
 export const GITHUB_OWNERSHIP_VCT = 'https://send.sorane.dev/vct/github-ownership/v1';
@@ -208,7 +219,7 @@ export async function verifyGitHubOwnershipAttestation(
 export async function toGitHubOwnershipAttachment(
   token: string,
   attestation: GitHubOwnershipAttestation,
-): Promise<RosterCredentialAttachmentValue> {
+): Promise<GitHubOwnershipAttachmentValue> {
   const checked = validateAttestationPayload(attestation);
   const sha256 = await sha256Hex(TE.encode(token));
   return {
