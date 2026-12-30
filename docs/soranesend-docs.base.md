@@ -50,7 +50,7 @@ sort:
 | **DID 名前解決** | [DID 名前解決設計書](design/did-name-resolution-ja.md) | [DID Name Resolution](design/did-name-resolution.md) |
 | **大容量・利用者別 S3** | [利用者別 S3 と大容量転送](design/custom-s3-storage-ja.md) | [Custom S3 Storage](design/custom-s3-storage.md) |
 | **5 クラウド KVS・TEE** | [KVS・Immutable コンテナ・TEE](design/kvs-stateless-containers-ja.md) | [KVS Stateless Containers](design/kvs-stateless-containers.md) |
-| **名簿・避難所・手続き** | [名簿管理・QR・VC・AI 補助](design/roster-management-ja.md) / [申請テンプレート](procedure-template-ja.md) | [Roster Management](design/roster-management.md) |
+| **名簿・避難所・手続き** | [名簿管理・QR・VC・AI 補助](design/roster-management-ja.md) / [申請テンプレート](procedure-template-ja.md) / [対話申請コンシェルジュ UX](design/procedure-concierge-ux-ja.md) | [Roster Management](design/roster-management.md) |
 | **AI 委任・MCP・A2A** | [エージェント委任・CLI・MCP・Skills](design/agent-delegation-and-mcp-ja.md) / [アプリ内 AI・BYOAI](design/ai-assistant-and-byoai-ja.md) / [MCP HTTP](design/mcp-http-ja.md) / [A2A (`send-cose-a2a-v1`)](design/send-cose-a2a-v1-ja.md) | [Agent Delegation](design/agent-delegation-and-mcp.md) / [MCP HTTP](design/mcp-http.md) / [A2A (`send-cose-a2a-v1`)](design/send-cose-a2a-v1.md) |
 | **モバイル SDK・UniFFI** | [モバイル SDK（iOS SendKit / Android SendApp）＆ UniFFI 設計書](design/mobile-sdk-and-ffi-ja.md) | *(日本語先行)* |
 | **OID4VP / mdoc / DC API** | [OID4VP / mdoc / DC API](design/oid4vp-mdoc-dc-api.md) / [OIDF HAIP 結果](conformance/openid4vc-ja.md) / [EUDI プライバシー](conformance/eudi-privacy-ja.md) | [OIDF HAIP Results](conformance/openid4vc.md) / [EUDI Privacy](conformance/eudi-privacy.md) |

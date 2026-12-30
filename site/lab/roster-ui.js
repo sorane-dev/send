@@ -50,6 +50,7 @@ import {
   importAnyRosterEventsBundle,
   isRosterAnyFileValue,
   isRosterBlobFileValue,
+  isRosterCredentialAttachmentValue,
   isRosterFileListValue,
   isRosterFileValue,
   isRosterGroupValue,
@@ -1232,15 +1233,18 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       const subParts = rec.procedure ? rec.roster.fields.flatMap((field) => {
         const value = entry.general_values[field.id];
         if (value === undefined || (['full_name', 'name'].includes(field.id) && value === primaryName)) return [];
-        const formatted = isRosterAnyFileValue(value)
-          ? `📎 ${value.name}`
-          : isRosterFileListValue(value)
-            ? `📎 ${value.length}件 (${value.map((f) => f.name).join(', ')})`
-            : isRosterGroupValue(value)
-              ? `${value.length}件`
-              : Array.isArray(value)
-                ? value.join('、')
-                : value;
+        const fileLabel = (f) => isRosterCredentialAttachmentValue(f) ? (f.label || f.format) : f.name;
+        const formatted = isRosterCredentialAttachmentValue(value)
+          ? `🪪 ${fileLabel(value)}`
+          : isRosterAnyFileValue(value)
+            ? `📎 ${fileLabel(value)}`
+            : isRosterFileListValue(value)
+              ? `📎 ${value.length}件 (${value.map(fileLabel).join(', ')})`
+              : isRosterGroupValue(value)
+                ? `${value.length}件`
+                : Array.isArray(value)
+                  ? value.join('、')
+                  : value;
         return [`${field.label} ${formatted}`];
       }) : [
         entry.general_values.shelter_type,
@@ -1400,6 +1404,14 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         const val = entry.general_values[field.id];
         const files = isRosterFileListValue(val) ? val : isRosterAnyFileValue(val) ? [val] : [];
         for (const fileItem of files) {
+          if (isRosterCredentialAttachmentValue(fileItem)) {
+            const badge = document.createElement('span');
+            badge.className = 'pill small';
+            badge.textContent = `🪪 ${fileItem.label || fileItem.format}`;
+            badge.title = `開示済みクレーム: ${Object.keys(fileItem.disclosed_claims || {}).join(', ')}`;
+            actWrap.append(badge);
+            continue;
+          }
           const btnDl = document.createElement('button');
           btnDl.type = 'button';
           btnDl.className = 'btn small-btn';

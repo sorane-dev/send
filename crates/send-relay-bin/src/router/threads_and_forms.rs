@@ -531,7 +531,11 @@ pub(super) async fn put_online_form(
     if actual_digest != digest {
         return err_json(StatusCode::BAD_REQUEST, "form_digest_mismatch");
     }
-    let Some(encoded_cose) = token.strip_prefix("sorane-spot:") else {
+    let (is_portal, encoded_cose) = if let Some(rest) = token.strip_prefix("sorane-portal:") {
+        (true, rest)
+    } else if let Some(rest) = token.strip_prefix("sorane-spot:") {
+        (false, rest)
+    } else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_signed_form");
     };
     if encoded_cose.is_empty()
@@ -557,33 +561,75 @@ pub(super) async fn put_online_form(
         return err_json(StatusCode::BAD_REQUEST, "invalid_form_recipient");
     };
     let expected_kid = format!("{}#root", auth.did.as_str());
-    let form_relay = form.get("relay").and_then(|v| v.as_str()).unwrap_or("");
-    let valid_recipient = verified.kid.as_deref() == Some(expected_kid.as_str())
-        && form.get("schema").and_then(|v| v.as_str()) == Some("sorane.spot.form.v2")
-        && form.get("receiverDid").and_then(|v| v.as_str()) == Some(auth.did.as_str())
-        && form.get("procedure").is_some_and(|v| v.is_object())
-        && manifest.subject_did.as_str() == auth.did.as_str()
+    let valid_manifest = manifest.subject_did.as_str() == auth.did.as_str()
         && manifest.relays.len() == 1
-        && manifest.relays[0].url == form_relay
         && matches!(
             manifest.relays[0].provider.as_str(),
             "cloudflare" | "custom"
         );
+    let valid_recipient = if is_portal {
+        let has_inline_faqs = form
+            .get("faqs")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        let has_valid_faq_pack_ref = form
+            .get("faq_pack_ref")
+            .and_then(|v| v.as_object())
+            .is_some_and(|r| {
+                let url_ok = r.get("url").and_then(|v| v.as_str()).is_some_and(|u| {
+                    u.len() > 8 && (u.starts_with("https://") || u.starts_with("http://"))
+                });
+                let sha_ok = r.get("sha256").and_then(|v| v.as_str()).is_some_and(|s| {
+                    s.len() == 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                });
+                url_ok && sha_ok
+            });
+        verified.kid.as_deref() == Some(expected_kid.as_str())
+            && form.get("schema").and_then(|v| v.as_str()) == Some("sorane.procedure.portal.v1")
+            && form.get("organizer_did").and_then(|v| v.as_str()) == Some(auth.did.as_str())
+            && form
+                .get("procedures")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            && form.get("faqs").and_then(|v| v.as_array()).is_some()
+            && (has_inline_faqs || has_valid_faq_pack_ref)
+            && valid_manifest
+    } else {
+        let form_relay = form.get("relay").and_then(|v| v.as_str()).unwrap_or("");
+        verified.kid.as_deref() == Some(expected_kid.as_str())
+            && form.get("schema").and_then(|v| v.as_str()) == Some("sorane.spot.form.v2")
+            && form.get("receiverDid").and_then(|v| v.as_str()) == Some(auth.did.as_str())
+            && form.get("procedure").is_some_and(|v| v.is_object())
+            && valid_manifest
+            && manifest.relays[0].url == form_relay
+    };
     if !valid_recipient {
         return err_json(StatusCode::BAD_REQUEST, "invalid_form_recipient");
     }
     let ms = now_ms();
     let now_sec = ms / 1000;
-    let form_expires_ms = match form.get("expiresAt") {
-        None | Some(serde_json::Value::Null) => u64::MAX,
-        Some(v) => {
-            let Some(sec) = v.as_u64() else {
-                return err_json(StatusCode::BAD_REQUEST, "expired_form");
-            };
-            if sec <= now_sec {
-                return err_json(StatusCode::BAD_REQUEST, "expired_form");
+    let form_expires_ms = if is_portal {
+        let Some(sec) = form.get("expires_at").and_then(|v| v.as_u64()) else {
+            return err_json(StatusCode::BAD_REQUEST, "expired_form");
+        };
+        if sec <= now_sec {
+            return err_json(StatusCode::BAD_REQUEST, "expired_form");
+        }
+        sec.saturating_mul(1000)
+    } else {
+        match form.get("expiresAt") {
+            None | Some(serde_json::Value::Null) => u64::MAX,
+            Some(v) => {
+                let Some(sec) = v.as_u64() else {
+                    return err_json(StatusCode::BAD_REQUEST, "expired_form");
+                };
+                if sec <= now_sec {
+                    return err_json(StatusCode::BAD_REQUEST, "expired_form");
+                }
+                sec.saturating_mul(1000)
             }
-            sec.saturating_mul(1000)
         }
     };
     let expires_at = ms.saturating_add(ONLINE_FORM_TTL_MS).min(form_expires_ms);

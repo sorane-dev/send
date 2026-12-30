@@ -14,6 +14,7 @@ import {
   validateRosterFieldConditions,
   validateRosterFieldDefinition,
   validateRosterFieldValue,
+  type AcceptedCredentialSpec,
   type CredentialTemplate,
   type Roster,
   type RosterEntry,
@@ -32,6 +33,30 @@ import {
 } from './procedure-guidance.js';
 
 export const PROCEDURE_TEMPLATE_SCHEMA = 'sorane.procedure.template.v1';
+
+/** OKF v0.3 envelope frontmatter keys stripped only when reading `type: procedure` concepts from OKFC. */
+export const OKF_ENVELOPE_FRONTMATTER_KEYS = new Set([
+  'type',
+  'profile',
+  'timestamp',
+  'description',
+  'tags',
+  'status',
+  'stale_after',
+  'superseded_by',
+  'generated',
+  'verified',
+  'sources',
+  'usage_window',
+  'body_format',
+  'resource',
+  'updated',
+  'lang',
+  'draft',
+  'digitalSourceType',
+  'aiDisclosureNote',
+  'aiSystems',
+]);
 
 export interface ProcedureIdClaimSpec {
   id: string;
@@ -58,6 +83,7 @@ export interface ProcedureFieldSpec {
   type: RosterFieldType;
   options?: string[];
   accept?: string[];
+  accept_credentials?: AcceptedCredentialSpec[];
   max_file_bytes?: number;
   max_files?: number;
   storage_mode?: RosterFileStorageMode;
@@ -360,7 +386,7 @@ function parseMarkdownSections(md: string): Array<{ heading: string; content: st
 
 function normalizeFieldSpec(input: unknown, path: string, applicant = false, depth = 0): ProcedureFieldSpec {
   const raw = procedureMapping(input, path, [
-    'id', 'label', 'type', 'options', 'accept', 'max_file_bytes', 'max_files', 'storage_mode',
+    'id', 'label', 'type', 'options', 'accept', 'accept_credentials', 'max_file_bytes', 'max_files', 'storage_mode',
     'subfields', 'max_items', 'visible_when',
     'required', 'sensitivity', 'allowed_roles', 'dedup_key', 'export_mask', 'from_id_claim',
     ...(applicant ? ['input_help', 'input_hint'] : []),
@@ -390,6 +416,25 @@ function normalizeFieldSpec(input: unknown, path: string, applicant = false, dep
   if (accept !== undefined && (!Array.isArray(accept) || accept.some((item) => typeof item !== 'string' || !item.trim())
     || String(raw.type) !== 'file')) {
     invalidSetting(raw, 'accept', `${path}.accept requires a list of MIME types and type file`);
+  }
+  let acceptCredentials: AcceptedCredentialSpec[] | undefined;
+  if (raw.accept_credentials !== undefined) {
+    if (String(raw.type) !== 'file' || !Array.isArray(raw.accept_credentials) || raw.accept_credentials.length === 0) {
+      invalidSetting(raw, 'accept_credentials', `${path}.accept_credentials requires a non-empty list on a file field`);
+    }
+    acceptCredentials = raw.accept_credentials.map((entry, idx) => {
+      const m = procedureMapping(entry, `${path}.accept_credentials[${idx}]`, [
+        'label', 'formats', 'vct', 'doctype', 'required_claims', 'optional_claims',
+      ]);
+      return {
+        label: String(m.label ?? ''),
+        formats: Array.isArray(m.formats) ? (m.formats as Array<'dc+sd-jwt' | 'mso_mdoc'>) : [],
+        ...(typeof m.vct === 'string' ? { vct: m.vct } : {}),
+        ...(typeof m.doctype === 'string' ? { doctype: m.doctype } : {}),
+        required_claims: Array.isArray(m.required_claims) ? (m.required_claims as string[]) : [],
+        ...(Array.isArray(m.optional_claims) ? { optional_claims: m.optional_claims as string[] } : {}),
+      };
+    });
   }
   const maxFileBytes = raw.max_file_bytes;
   if (maxFileBytes !== undefined && (typeof maxFileBytes !== 'number' || !Number.isSafeInteger(maxFileBytes)
@@ -454,6 +499,7 @@ function normalizeFieldSpec(input: unknown, path: string, applicant = false, dep
     sensitivity: raw.sensitivity === 'restricted' ? 'restricted' : 'general',
     ...(Array.isArray(options) ? { options } : {}),
     ...(Array.isArray(accept) ? { accept: accept.map((m) => m.trim().toLowerCase()) } : {}),
+    ...(acceptCredentials ? { accept_credentials: acceptCredentials } : {}),
     ...(typeof maxFileBytes === 'number' ? { max_file_bytes: maxFileBytes } : {}),
     ...(typeof maxFiles === 'number' ? { max_files: maxFiles } : {}),
     ...(storageMode === 'inline' || storageMode === 'blob' ? { storage_mode: storageMode } : {}),
@@ -541,6 +587,26 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || nextIdx !== lines.length) {
     throw new Error('Procedure template frontmatter must be a YAML mapping');
   }
+  return parseProcedureTemplateObject(parsed as Record<string, unknown>, guideBody);
+}
+
+/**
+ * Validates and normalizes an already-parsed procedure template frontmatter object
+ * (e.g. extracted from an OKFC `concepts.frontmatter` JSON column).
+ */
+export function parseProcedureTemplateObject(
+  rawFrontmatter: Record<string, unknown>,
+  guideBody: string,
+  options?: { stripOkfEnvelope?: boolean },
+): ParsedProcedureTemplate {
+  if (!rawFrontmatter || typeof rawFrontmatter !== 'object' || Array.isArray(rawFrontmatter)) {
+    throw new Error('Procedure template frontmatter must be a YAML mapping');
+  }
+  const parsed: Record<string, unknown> = options?.stripOkfEnvelope
+    ? Object.fromEntries(
+        Object.entries(rawFrontmatter).filter(([key]) => !OKF_ENVELOPE_FRONTMATTER_KEYS.has(key)),
+      )
+    : rawFrontmatter;
   const fm = procedureMapping(parsed, 'procedure', [
     'schema', 'id', 'version', 'title', 'category', 'legal_basis', 'issuer_role',
     'identity_verification', 'intake_fields', 'review_fields', 'workflow', 'credential', 'applicant_guide',
@@ -822,6 +888,7 @@ export function compileProcedureTemplate(
       sensitivity: f.sensitivity,
       ...(f.options ? { options: [...f.options] } : {}),
       ...(f.accept ? { accept: [...f.accept] } : {}),
+      ...(f.accept_credentials ? { accept_credentials: f.accept_credentials.map((c) => ({ ...c, formats: [...c.formats], required_claims: [...c.required_claims], ...(c.optional_claims ? { optional_claims: [...c.optional_claims] } : {}) })) } : {}),
       ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
       ...(f.max_files !== undefined ? { max_files: f.max_files } : {}),
       ...(f.storage_mode ? { storage_mode: f.storage_mode } : {}),
@@ -912,6 +979,7 @@ export function compileProcedureTemplate(
     sensitivity: f.sensitivity,
     ...(f.options ? { options: [...f.options] } : {}),
     ...(f.accept ? { accept: [...f.accept] } : {}),
+    ...(f.accept_credentials ? { accept_credentials: f.accept_credentials.map((c) => ({ ...c, formats: [...c.formats], required_claims: [...c.required_claims], ...(c.optional_claims ? { optional_claims: [...c.optional_claims] } : {}) })) } : {}),
     ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
     ...(f.max_files !== undefined ? { max_files: f.max_files } : {}),
     ...(f.storage_mode ? { storage_mode: f.storage_mode } : {}),
