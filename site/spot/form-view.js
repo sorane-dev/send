@@ -3,7 +3,7 @@
 import { base64UrlEncode, sha256Hex } from '../app/protocol/cose-envelope.js';
 import { assessAttachmentSafety } from '../app/protocol/file-safety.js';
 import {
-  isRosterAnyFileValue, isRosterBlobFileValue, isRosterFieldVisible, isRosterFileListValue,
+  isRosterAnyFileValue, isRosterBlobFileValue, isRosterCredentialAttachmentValue, isRosterFieldVisible, isRosterFileListValue,
   isRosterFileValue, isRosterGroupValue, MAX_ROSTER_BLOB_FILE_BYTES, MAX_ROSTER_FILE_BYTES,
   validateRosterFieldValue,
 } from '../app/protocol/roster.js';
@@ -674,10 +674,22 @@ export function renderV2Options(form, values = {}) {
   return details;
 }
 
+function formatSingleFileLike(item) {
+  if (isRosterCredentialAttachmentValue(item)) {
+    const claims = Object.entries(item.disclosed_claims || {})
+      .slice(0, 3)
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(' / ');
+    const title = item.label || 'ウォレット証明書';
+    return claims ? `🪪 ${title}（${claims}）` : `🪪 ${title}`;
+  }
+  return `📎 ${item.name} (${formatFileLimit(item.size)})`;
+}
+
 export function formatApplicantAnswer(value) {
   if (typeof value === 'boolean') return value ? 'はい' : 'いいえ';
-  if (isFileLikeItem(value)) return `📎 ${value.name} (${formatFileLimit(value.size)})`;
-  if (isFileLikeList(value)) return value.map((item) => `📎 ${item.name} (${formatFileLimit(item.size)})`).join('、');
+  if (isFileLikeItem(value)) return formatSingleFileLike(value);
+  if (isFileLikeList(value)) return value.map((item) => formatSingleFileLike(item)).join('、');
   if (isRosterGroupValue(value)) {
     if (!value.length) return '未入力';
     return value.map((row, i) => `${i + 1}) ${Object.values(row).map((v) => formatApplicantAnswer(v)).join(' / ')}`).join('；');

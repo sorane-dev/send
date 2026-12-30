@@ -479,6 +479,10 @@ export async function handleAdminAndOidcRegistrationRoutes(
     options.githubAppOAuth,
     CORS_HEADERS,
     options.fetchImpl as typeof fetch | undefined,
+    {
+      resolveRelaySigningKey: () => ctx.resolveRelaySigningKey(options),
+      nowSec,
+    },
   );
   if (githubOAuthResponse) {
     return githubOAuthResponse;

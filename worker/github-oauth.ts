@@ -2,6 +2,11 @@
 // Stateless GitHub App User-to-Server OAuth PKCE code exchange & expiring token refresh.
 // Stores zero tokens, zero codes, and zero user identity on the relay.
 
+import {
+  createSignedGitHubOwnershipAttestation,
+  isValidGitHubLogin,
+} from '../protocol/github-ownership.js';
+import type { DeliverySigningPrivateJwk, DeliverySigningPublicJwk } from '../protocol/delivery-envelope.js';
 import { BodyTooLargeError, readJsonObject } from './request-body.js';
 
 export const GITHUB_OAUTH_ACCESS_TOKEN_URL = 'https://github.com/login/oauth/access_token';
@@ -9,6 +14,16 @@ export const GITHUB_API_USER_URL = 'https://api.github.com/user';
 const MAX_OAUTH_BODY_BYTES = 4096;
 const MAX_GITHUB_JSON_BYTES = 16 * 1024;
 const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
+const ATTESTATION_NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+
+export interface GitHubOAuthAttestationOptions {
+  resolveRelaySigningKey?: () => Promise<{
+    did: string;
+    privateJwk: unknown;
+    publicJwk: unknown;
+  } | null>;
+  nowSec?: number;
+}
 
 export interface GitHubAppOAuthConfig {
   clientId: string;
@@ -72,10 +87,10 @@ function noStoreJson(
   });
 }
 
-async function fetchGitHubLoginBestEffort(
+async function fetchGitHubUserBestEffort(
   accessToken: string,
   fetchFn: typeof fetch,
-): Promise<string | undefined> {
+): Promise<{ login: string; id?: number } | undefined> {
   try {
     const res = await fetchFn(GITHUB_API_USER_URL, {
       method: 'GET',
@@ -90,14 +105,20 @@ async function fetchGitHubLoginBestEffort(
     });
     if (!res.ok) return undefined;
     const data = await readJsonObject(res, MAX_GITHUB_JSON_BYTES);
-    return typeof data?.login === 'string' && data.login.trim() ? data.login.trim() : undefined;
+    const login = typeof data?.login === 'string' && data.login.trim() ? data.login.trim() : undefined;
+    if (!login) return undefined;
+    const id = typeof data?.id === 'number' && Number.isSafeInteger(data.id) && data.id > 0
+      ? data.id
+      : undefined;
+    return { login, ...(id !== undefined ? { id } : {}) };
   } catch {
     return undefined;
   }
 }
 
 /**
- * Handle stateless GitHub App OAuth PKCE exchange and refresh endpoints:
+ * Handle stateless GitHub App OAuth PKCE config, exchange, and refresh endpoints:
+ * - GET  /api/delivery/v1/oauth/github/config
  * - POST /api/delivery/v1/oauth/github/exchange
  * - POST /api/delivery/v1/oauth/github/refresh
  */
@@ -107,11 +128,27 @@ export async function handleGitHubAppOAuthRequest(
   config: GitHubAppOAuthConfig | undefined,
   corsHeaders: Record<string, string>,
   fetchImpl?: typeof fetch,
+  attestationOptions?: GitHubOAuthAttestationOptions,
 ): Promise<Response | null> {
+  const isConfig = pathname === '/api/delivery/v1/oauth/github/config';
   const isExchange = pathname === '/api/delivery/v1/oauth/github/exchange';
   const isRefresh = pathname === '/api/delivery/v1/oauth/github/refresh';
-  if (!isExchange && !isRefresh) {
+  if (!isConfig && !isExchange && !isRefresh) {
     return null;
+  }
+
+  if (isConfig) {
+    if (request.method !== 'GET') {
+      return noStoreJson({ error: 'method_not_allowed' }, 405, corsHeaders);
+    }
+    if (!config) {
+      return noStoreJson({ configured: false }, 200, corsHeaders);
+    }
+    return noStoreJson({
+      configured: true,
+      client_id: config.clientId,
+      allowed_redirect_uris: [...config.allowedRedirectUris],
+    }, 200, corsHeaders);
   }
 
   if (request.method !== 'POST') {
@@ -140,6 +177,11 @@ export async function handleGitHubAppOAuthRequest(
     client_secret: config.clientSecret,
   };
 
+  let issueAttestation = false;
+  let omitAccessToken = false;
+  let audienceDid = '';
+  let attestationNonce = '';
+
   if (isExchange) {
     const code = typeof body.code === 'string' ? body.code.trim() : '';
     const codeVerifier = typeof body.code_verifier === 'string' ? body.code_verifier.trim() : '';
@@ -153,6 +195,15 @@ export async function handleGitHubAppOAuthRequest(
     const redirectUri = validateRedirectUri(rawRedirect, config.allowedRedirectUris);
     if (!redirectUri) {
       return noStoreJson({ error: 'invalid_redirect_uri' }, 400, corsHeaders);
+    }
+    issueAttestation = body.issue_attestation === true;
+    omitAccessToken = body.omit_access_token === true;
+    if (issueAttestation) {
+      audienceDid = typeof body.audience_did === 'string' ? body.audience_did.trim() : '';
+      attestationNonce = typeof body.nonce === 'string' ? body.nonce.trim() : '';
+      if (!audienceDid.startsWith('did:jwk:') || audienceDid.length > 4096 || !ATTESTATION_NONCE_RE.test(attestationNonce)) {
+        return noStoreJson({ error: 'invalid_attestation_request' }, 400, corsHeaders);
+      }
     }
     upstreamPayload.code = code;
     upstreamPayload.code_verifier = codeVerifier;
@@ -222,9 +273,47 @@ export async function handleGitHubAppOAuthRequest(
   }
 
   if (isExchange) {
-    const login = await fetchGitHubLoginBestEffort(accessToken, fetchFn);
-    if (login) {
-      responsePayload.login = login;
+    const user = await fetchGitHubUserBestEffort(accessToken, fetchFn);
+    if (user?.login) {
+      responsePayload.login = user.login;
+    }
+    if (user?.id !== undefined) {
+      responsePayload.github_user_id = user.id;
+    }
+    if (issueAttestation) {
+      if (!user?.login || !isValidGitHubLogin(user.login)) {
+        return noStoreJson({ error: 'github_user_lookup_failed' }, 502, corsHeaders);
+      }
+      const relayKey = await attestationOptions?.resolveRelaySigningKey?.();
+      if (!relayKey) {
+        return noStoreJson({ error: 'attestation_signer_unavailable' }, 503, corsHeaders);
+      }
+      const issued = await createSignedGitHubOwnershipAttestation(
+        {
+          github_login: user.login,
+          github_user_id: user.id,
+          audience_did: audienceDid,
+          nonce: attestationNonce,
+          nowSec: attestationOptions?.nowSec,
+        },
+        {
+          privateJwk: relayKey.privateJwk as DeliverySigningPrivateJwk,
+          publicJwk: relayKey.publicJwk as DeliverySigningPublicJwk,
+        },
+      );
+      responsePayload.ownership_attestation = {
+        token: issued.token,
+        issuer_did: relayKey.did,
+        sha256: issued.sha256,
+        attestation: issued.attestation,
+      };
+      if (omitAccessToken) {
+        delete responsePayload.access_token;
+        delete responsePayload.token_type;
+        delete responsePayload.expires_in;
+        delete responsePayload.refresh_token;
+        delete responsePayload.refresh_token_expires_in;
+      }
     }
   }
 

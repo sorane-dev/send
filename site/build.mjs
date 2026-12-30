@@ -721,6 +721,9 @@ async function output(path, write) {
 const appFiles = (await readdir(new URL('site/app/', root), { withFileTypes: true }))
   .filter((entry) => entry.isFile())
   .map((entry) => entry.name);
+const guideFiles = (await readdir(new URL('site/guide/', root), { withFileTypes: true }))
+  .filter((entry) => entry.isFile())
+  .map((entry) => entry.name);
 const labFiles = (await readdir(new URL('site/lab/', root), { withFileTypes: true }))
   .filter((entry) => entry.isFile())
   .map((entry) => entry.name);
@@ -917,13 +920,14 @@ await Promise.all([
       `  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ${siteOrigin}; img-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n`,
   }).map(([path, html]) => output(path, (target) => writeFile(target, html))),
   ...appFiles.map((f) => output('app/' + f, (target) => copyFile(new URL('site/app/' + f, root), target))),
+  ...guideFiles.map((f) => output('app/guide/' + f, (target) => copyFile(new URL('site/guide/' + f, root), target))),
   ...labFiles.map((f) => output('lab/' + f, (target) => copyFile(new URL('site/lab/' + f, root), target))),
   ...(hasStagedWasm
     ? [cp(new URL('site/app/wasm/', root), new URL('dist/app/wasm/', root), { recursive: true })]
     : []),
   output('app/site-entry.procedure.md', (target) => copyFile(new URL('docs/templates/site-entry.procedure.md', root), target)),
   output('app/employee-onboarding.procedure.md', (target) => copyFile(new URL('docs/templates/employee-onboarding.procedure.md', root), target)),
-  ...['study-session', 'social-gathering', 'shelter-registration', 'shelter-evacuee-bcp', 'risai-shomei-field', 'hr-mynumber-onboarding', 'b2b-vendor-screening'].map((id) => output(
+  ...['study-session', 'social-gathering', 'shelter-registration', 'shelter-evacuee-bcp', 'risai-shomei-field', 'hr-mynumber-onboarding', 'b2b-vendor-screening', 'sorane-contributor-onboarding', 'sorane-committer-key'].map((id) => output(
     `app/${id}.procedure.md`,
     (target) => copyFile(new URL(`docs/templates/${id}.procedure.md`, root), target),
   )),

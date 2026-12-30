@@ -11,12 +11,14 @@
     "skipLibCheck": true,
     "rootDirs": [".", "../node_modules/.cache/send-site-types"],
     "paths": {
-      "/app/protocol/*": ["../node_modules/.cache/send-site-types/app/protocol/*"]
+      "/app/protocol/*": ["../node_modules/.cache/send-site-types/app/protocol/*"],
+      "/spot/*": ["./spot/*"]
     }
   },
   "include": [
     "./types.d.ts",
     "./app/*.js",
+    "./guide/*.js",
     "./lab/*.js",
     "./spot/*.js",
     "./legal-intake.js"

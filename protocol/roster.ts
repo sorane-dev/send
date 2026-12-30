@@ -73,9 +73,52 @@ export interface RosterBlobFileValue {
   captured_at?: string;
 }
 
-export type RosterAnyFileValue = RosterFileValue | RosterBlobFileValue;
+export interface AcceptedCredentialSpec {
+  label: string;
+  formats: Array<'dc+sd-jwt' | 'mso_mdoc'>;
+  vct?: string;
+  doctype?: string;
+  required_claims: string[];
+  optional_claims?: string[];
+}
+
+export interface RosterCredentialAttachmentValue {
+  kind: 'credential_presentation';
+  format: 'dc+sd-jwt' | 'mso_mdoc';
+  label?: string;
+  vct?: string;
+  doctype?: string;
+  disclosed_claims: Record<string, string | number | boolean>;
+  presentation_token?: string;
+  device_response_b64u?: string;
+  presented_at: number;
+  sha256: string;
+}
+
+export type RosterAnyFileValue = RosterFileValue | RosterBlobFileValue | RosterCredentialAttachmentValue;
 export type RosterScalarValue = string | number | boolean | string[];
 export type RosterGroupRow = Record<string, RosterScalarValue | RosterAnyFileValue | RosterAnyFileValue[]>;
+
+const VALID_CREDENTIAL_FORMATS = new Set<string>(['dc+sd-jwt', 'mso_mdoc']);
+const MAX_CREDENTIAL_TOKEN_CHARS = 65_536;
+const MAX_ACCEPTED_CREDENTIALS = 8;
+const MAX_CREDENTIAL_CLAIMS = 16;
+
+export function isRosterCredentialAttachmentValue(value: unknown): value is RosterCredentialAttachmentValue {
+  const v = value as Partial<RosterCredentialAttachmentValue> | null;
+  return Boolean(
+    v
+    && typeof v === 'object'
+    && !Array.isArray(v)
+    && v.kind === 'credential_presentation'
+    && (v.format === 'dc+sd-jwt' || v.format === 'mso_mdoc')
+    && typeof v.sha256 === 'string'
+    && typeof v.presented_at === 'number'
+    && v.disclosed_claims
+    && typeof v.disclosed_claims === 'object'
+    && !Array.isArray(v.disclosed_claims),
+  );
+}
 
 export function isRosterFileValue(value: unknown): value is RosterFileValue {
   return Boolean(
@@ -110,7 +153,7 @@ export function isRosterBlobFileValue(value: unknown): value is RosterBlobFileVa
 }
 
 export function isRosterAnyFileValue(value: unknown): value is RosterAnyFileValue {
-  return isRosterFileValue(value) || isRosterBlobFileValue(value);
+  return isRosterFileValue(value) || isRosterBlobFileValue(value) || isRosterCredentialAttachmentValue(value);
 }
 
 export function isRosterFileListValue(value: unknown): value is RosterAnyFileValue[] {
@@ -145,6 +188,7 @@ export type RosterFieldValue =
   | string[]
   | RosterFileValue
   | RosterBlobFileValue
+  | RosterCredentialAttachmentValue
   | RosterAnyFileValue[]
   | RosterGroupRow[];
 
@@ -167,6 +211,7 @@ export interface RosterField {
   type: RosterFieldType;
   options?: string[];
   accept?: string[];
+  accept_credentials?: AcceptedCredentialSpec[];
   max_file_bytes?: number;
   max_files?: number;
   storage_mode?: RosterFileStorageMode;
@@ -518,6 +563,7 @@ export function validateRosterFieldDefinition(field: RosterField, depth = 0): Ro
       || field.options.some((o) => typeof o !== 'string' || !o.trim() || o.length > 64))) {
     throw new Error(`Invalid options for roster field ${field.id}`);
   }
+  let validatedAcceptCredentials: AcceptedCredentialSpec[] | undefined;
   if (field.type === 'file') {
     if (!Array.isArray(field.accept) || field.accept.length === 0 || field.accept.length > 16
       || field.accept.some((m) => typeof m !== 'string' || !SAFE_ROSTER_FILE_MIME_SET.has(m.trim().toLowerCase()))) {
@@ -537,13 +583,70 @@ export function validateRosterFieldDefinition(field: RosterField, depth = 0): Ro
     if (!Number.isSafeInteger(maxFiles) || maxFiles < 1 || maxFiles > MAX_ROSTER_MULTI_FILES) {
       throw new Error(`Invalid max_files for file field ${field.id}`);
     }
+    if (field.accept_credentials !== undefined) {
+      if (!Array.isArray(field.accept_credentials) || field.accept_credentials.length === 0 || field.accept_credentials.length > MAX_ACCEPTED_CREDENTIALS) {
+        throw new Error(`Invalid accept_credentials for file field ${field.id}`);
+      }
+      validatedAcceptCredentials = field.accept_credentials.map((spec, idx) => {
+        if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+          throw new Error(`Invalid accept_credentials[${idx}] for file field ${field.id}`);
+        }
+        if (typeof spec.label !== 'string' || !spec.label.trim() || spec.label.length > 64) {
+          throw new Error(`Invalid accept_credentials[${idx}].label for file field ${field.id}`);
+        }
+        if (!Array.isArray(spec.formats) || spec.formats.length === 0
+          || spec.formats.some((fmt) => !VALID_CREDENTIAL_FORMATS.has(fmt))
+          || new Set(spec.formats).size !== spec.formats.length) {
+          throw new Error(`Invalid accept_credentials[${idx}].formats for file field ${field.id}`);
+        }
+        const vct = typeof spec.vct === 'string' && spec.vct.trim() ? spec.vct.trim() : undefined;
+        const doctype = typeof spec.doctype === 'string' && spec.doctype.trim() ? spec.doctype.trim() : undefined;
+        if (spec.vct !== undefined && !vct) {
+          throw new Error(`Invalid accept_credentials[${idx}].vct for file field ${field.id}`);
+        }
+        if (spec.doctype !== undefined && !doctype) {
+          throw new Error(`Invalid accept_credentials[${idx}].doctype for file field ${field.id}`);
+        }
+        if (!vct && !doctype) {
+          throw new Error(`accept_credentials[${idx}] requires vct or doctype for file field ${field.id}`);
+        }
+        if (!Array.isArray(spec.required_claims) || spec.required_claims.length === 0 || spec.required_claims.length > MAX_CREDENTIAL_CLAIMS
+          || spec.required_claims.some((c) => typeof c !== 'string' || !c.trim() || c.length > 64)
+          || new Set(spec.required_claims.map((c) => c.trim())).size !== spec.required_claims.length) {
+          throw new Error(`Invalid accept_credentials[${idx}].required_claims for file field ${field.id}`);
+        }
+        const reqClaims = spec.required_claims.map((c) => c.trim());
+        const reqSet = new Set(reqClaims);
+        let optClaims: string[] | undefined;
+        if (spec.optional_claims !== undefined) {
+          if (!Array.isArray(spec.optional_claims) || spec.optional_claims.length > MAX_CREDENTIAL_CLAIMS
+            || spec.optional_claims.some((c) => typeof c !== 'string' || !c.trim() || c.length > 64)
+            || new Set(spec.optional_claims.map((c) => c.trim())).size !== spec.optional_claims.length) {
+            throw new Error(`Invalid accept_credentials[${idx}].optional_claims for file field ${field.id}`);
+          }
+          optClaims = spec.optional_claims.map((c) => c.trim());
+          if (optClaims.some((c) => reqSet.has(c))) {
+            throw new Error(`accept_credentials[${idx}] has overlapping required_claims and optional_claims for file field ${field.id}`);
+          }
+        }
+        return {
+          label: spec.label.trim(),
+          formats: [...spec.formats],
+          ...(vct ? { vct } : {}),
+          ...(doctype ? { doctype } : {}),
+          required_claims: reqClaims,
+          ...(optClaims ? { optional_claims: optClaims } : {}),
+        };
+      });
+    }
   } else if (
     field.accept !== undefined
+    || field.accept_credentials !== undefined
     || field.max_file_bytes !== undefined
     || field.max_files !== undefined
     || field.storage_mode !== undefined
   ) {
-    throw new Error(`accept, max_file_bytes, max_files and storage_mode are only allowed for file fields (${field.id})`);
+    throw new Error(`accept, accept_credentials, max_file_bytes, max_files and storage_mode are only allowed for file fields (${field.id})`);
   }
 
   let validatedSubfields: RosterField[] | undefined;
@@ -595,6 +698,7 @@ export function validateRosterFieldDefinition(field: RosterField, depth = 0): Ro
     ...(field.options ? { options: [...field.options] } : {}),
     ...(field.type === 'file' ? {
       accept: [...new Set((field.accept ?? []).map((m) => m.trim().toLowerCase()))],
+      ...(validatedAcceptCredentials ? { accept_credentials: validatedAcceptCredentials } : {}),
       max_file_bytes: field.max_file_bytes ?? defaultMax,
       ...(storageMode === 'blob' ? { storage_mode: 'blob' as const } : {}),
       ...(field.max_files !== undefined ? { max_files: field.max_files } : {}),
@@ -616,6 +720,88 @@ function validateSingleRosterFileValue(field: RosterField, raw: unknown): Roster
   const storageMode: RosterFileStorageMode = field.storage_mode ?? 'inline';
   const maxCap = storageMode === 'blob' ? MAX_ROSTER_BLOB_FILE_BYTES : MAX_ROSTER_FILE_BYTES;
   const maxBytes = Math.min(field.max_file_bytes ?? maxCap, maxCap);
+
+  if (isRosterCredentialAttachmentValue(raw)) {
+    const specs = field.accept_credentials;
+    if (!specs?.length) {
+      throw new Error(`Credential presentations are not accepted for file field ${field.id}`);
+    }
+    if (!HEX_SHA256_RE.test(raw.sha256)) {
+      throw new Error(`Invalid credential presentation sha256 for ${field.id}`);
+    }
+    if (!Number.isSafeInteger(raw.presented_at) || raw.presented_at <= 0) {
+      throw new Error(`Invalid credential presentation presented_at for ${field.id}`);
+    }
+    const rawVct = typeof raw.vct === 'string' && raw.vct.trim() ? raw.vct.trim() : undefined;
+    const rawDoctype = typeof raw.doctype === 'string' && raw.doctype.trim() ? raw.doctype.trim() : undefined;
+    if (!rawVct && !rawDoctype) {
+      throw new Error(`Credential presentation requires vct or doctype for ${field.id}`);
+    }
+    const matchedSpec = specs.find((spec) => {
+      if (!spec.formats.includes(raw.format)) return false;
+      const vctMatches = raw.format === 'dc+sd-jwt'
+        ? (spec.vct ? rawVct === spec.vct : true)
+        : (spec.vct && rawVct ? rawVct === spec.vct : true);
+      const doctypeMatches = raw.format === 'mso_mdoc'
+        ? (spec.doctype ? rawDoctype === spec.doctype : true)
+        : (spec.doctype && rawDoctype ? rawDoctype === spec.doctype : true);
+      if (!vctMatches || !doctypeMatches) return false;
+      return Boolean((spec.vct && rawVct === spec.vct) || (spec.doctype && rawDoctype === spec.doctype));
+    });
+    if (!matchedSpec) {
+      throw new Error(`Credential presentation format or type does not match accepted specifications for ${field.id}`);
+    }
+    let presentationToken: string | undefined;
+    let deviceResponseB64u: string | undefined;
+    if (raw.format === 'dc+sd-jwt') {
+      if (typeof raw.presentation_token !== 'string' || !raw.presentation_token.trim()
+        || raw.presentation_token.length > MAX_CREDENTIAL_TOKEN_CHARS) {
+        throw new Error(`Invalid dc+sd-jwt presentation_token for ${field.id}`);
+      }
+      presentationToken = raw.presentation_token.trim();
+    } else {
+      if (typeof raw.device_response_b64u !== 'string' || !raw.device_response_b64u.trim()
+        || raw.device_response_b64u.length > MAX_CREDENTIAL_TOKEN_CHARS
+        || !B64U_RE.test(raw.device_response_b64u.trim())) {
+        throw new Error(`Invalid mso_mdoc device_response_b64u for ${field.id}`);
+      }
+      deviceResponseB64u = raw.device_response_b64u.trim();
+    }
+    const allowedKeys = new Set([...matchedSpec.required_claims, ...(matchedSpec.optional_claims ?? [])]);
+    const cleanClaims: Record<string, string | number | boolean> = {};
+    for (const [k, v] of Object.entries(raw.disclosed_claims)) {
+      if (!allowedKeys.has(k)) {
+        throw new Error(`Disclosed claim ${k} is not permitted for ${field.id}`);
+      }
+      if (typeof v !== 'string' && !(typeof v === 'number' && Number.isFinite(v)) && typeof v !== 'boolean') {
+        throw new Error(`Disclosed claim ${k} must be a scalar value for ${field.id}`);
+      }
+      if (typeof v === 'string' && v.length > 512) {
+        throw new Error(`Disclosed claim ${k} exceeds maximum length for ${field.id}`);
+      }
+      cleanClaims[k] = v;
+    }
+    for (const reqKey of matchedSpec.required_claims) {
+      if (!Object.hasOwn(cleanClaims, reqKey)) {
+        throw new Error(`Missing required disclosed claim ${reqKey} for ${field.id}`);
+      }
+      if (typeof cleanClaims[reqKey] === 'string' && !(cleanClaims[reqKey] as string).trim()) {
+        throw new Error(`Empty required disclosed claim ${reqKey} for ${field.id}`);
+      }
+    }
+    return {
+      kind: 'credential_presentation',
+      format: raw.format,
+      label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim().slice(0, 64) : matchedSpec.label,
+      ...(rawVct ? { vct: rawVct } : {}),
+      ...(rawDoctype ? { doctype: rawDoctype } : {}),
+      disclosed_claims: cleanClaims,
+      ...(presentationToken ? { presentation_token: presentationToken } : {}),
+      ...(deviceResponseB64u ? { device_response_b64u: deviceResponseB64u } : {}),
+      presented_at: raw.presented_at,
+      sha256: raw.sha256,
+    };
+  }
 
   if (isRosterBlobFileValue(raw)) {
     if (storageMode !== 'blob') {
@@ -1290,10 +1476,13 @@ export function formatRosterCsv(
           : entry.general_values[field.id];
         if (val === undefined) return '';
         let text: string;
+        const formatFileCell = (f: RosterAnyFileValue): string => isRosterCredentialAttachmentValue(f)
+          ? `${f.label ?? f.format} (vc:${f.format}, sha256:${f.sha256.slice(0, 8)})`
+          : `${f.name} (${f.size}B, sha256:${f.sha256.slice(0, 8)})`;
         if (isRosterAnyFileValue(val)) {
-          text = `${val.name} (${val.size}B, sha256:${val.sha256.slice(0, 8)})`;
+          text = formatFileCell(val);
         } else if (isRosterFileListValue(val)) {
-          text = val.map((f) => `${f.name} (${f.size}B, sha256:${f.sha256.slice(0, 8)})`).join('; ');
+          text = val.map(formatFileCell).join('; ');
         } else if (field.type === 'repeatable_group' && isRosterGroupValue(val)) {
           text = val.map((r) => Object.values(r).map((v) => String(v)).join('/')).join('; ');
         } else if (Array.isArray(val)) {

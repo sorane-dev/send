@@ -17,7 +17,7 @@ import type { Oid4vpResponsePayload } from './oid4vp-mdoc.js';
 import type { SpotIdentityVerificationSpec } from './spot-oid4vp.js';
 import {
   MAX_ROSTER_BLOB_FILE_BYTES, SAFE_ROSTER_FILE_MIMES,
-  computeDedupDigests, createSignedRosterEvent, isRosterBlobFileValue, isRosterFileListValue,
+  computeDedupDigests, createSignedRosterEvent, isRosterBlobFileValue, isRosterCredentialAttachmentValue, isRosterFileListValue,
   isRosterFileValue, sealRestrictedRosterFields, validateRosterFieldConditions,
   validateRosterFieldDefinition, validateRosterValues,
   type ProxyRegistrationMeta, type ReplyTarget, type Roster, type RosterBlobFileValue,
@@ -573,6 +573,7 @@ function compactFieldForWire(f: SpotFormV2['fields'][number]): Record<string, un
     type: f.type,
     ...(f.options ? { options: f.options } : {}),
     ...(f.accept ? { accept: f.accept } : {}),
+    ...(f.accept_credentials ? { accept_credentials: f.accept_credentials.map((c) => ({ ...c, formats: [...c.formats], required_claims: [...c.required_claims], ...(c.optional_claims ? { optional_claims: [...c.optional_claims] } : {}) })) } : {}),
     ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
     ...(f.max_files !== undefined ? { max_files: f.max_files } : {}),
     ...(f.storage_mode ? { storage_mode: f.storage_mode } : {}),
@@ -619,6 +620,7 @@ export function spotFormV2FromRoster(
     sensitivity: f.sensitivity,
     ...(f.options ? { options: f.options } : {}),
     ...(f.accept ? { accept: f.accept } : {}),
+    ...(f.accept_credentials ? { accept_credentials: f.accept_credentials.map((c) => ({ ...c, formats: [...c.formats], required_claims: [...c.required_claims], ...(c.optional_claims ? { optional_claims: [...c.optional_claims] } : {}) })) } : {}),
     ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
     ...(f.max_files !== undefined ? { max_files: f.max_files } : {}),
     ...(f.storage_mode ? { storage_mode: f.storage_mode } : {}),
@@ -790,11 +792,14 @@ export function validateSpotResponseV2Values(
   for (const [k, v] of Object.entries(normalized.general)) {
     if (isRosterFileValue(v)) {
       totalInlineFileBytes += v.size;
+    } else if (isRosterCredentialAttachmentValue(v)) {
+      totalInlineFileBytes += encoder.encode(JSON.stringify(v)).length;
     } else if (isRosterBlobFileValue(v)) {
       totalBlobRefs += 1;
     } else if (isRosterFileListValue(v)) {
       for (const item of v) {
         if (isRosterBlobFileValue(item)) totalBlobRefs += 1;
+        else if (isRosterCredentialAttachmentValue(item)) totalInlineFileBytes += encoder.encode(JSON.stringify(item)).length;
         else totalInlineFileBytes += item.size;
       }
     } else {

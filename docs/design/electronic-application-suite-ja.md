@@ -71,3 +71,4 @@ node scripts/eapp-verify.mjs --mode check-manifest \
 - Domain 1 Step 3（自治体本番ガードレール）: [`municipal-production-step3-ja.md`](municipal-production-step3-ja.md)
 - Domain 2（企業人事・マイナンバー収集）: [`enterprise-hr-mynumber-ja.md`](enterprise-hr-mynumber-ja.md)
 - Domain 3（B2B 高機密・取引先審査）: [`b2b-vendor-screening-ja.md`](b2b-vendor-screening-ja.md)
+- 申請者向け対話コンシェルジュ UX（URL スコープ型 FAQ × 勧奨 × チャット入力 × Wallet 引き出し）: [`procedure-concierge-ux-ja.md`](procedure-concierge-ux-ja.md)

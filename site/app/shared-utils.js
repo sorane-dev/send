@@ -10,6 +10,7 @@ import {
 } from './protocol/findability.js';
 import {
   isRosterAnyFileValue,
+  isRosterCredentialAttachmentValue,
   isRosterFileListValue,
   isRosterGroupValue,
 } from './protocol/roster.js';
@@ -173,7 +174,11 @@ export function formatValueForSummary(val) {
   if (val === undefined || val === null || val === '') return '';
   if (typeof val === 'boolean') return val ? 'はい' : 'いいえ';
   if (isRosterFileListValue(val)) return `📎 ${val.length} 件のファイル`;
-  if (isRosterAnyFileValue(val)) return `📎 ${val.name || '添付ファイル'}`;
+  if (isRosterAnyFileValue(val)) {
+    return isRosterCredentialAttachmentValue(val)
+      ? `🪪 ${val.label || 'ウォレット証明書'}`
+      : `📎 ${val.name || '添付ファイル'}`;
+  }
   if (isRosterGroupValue(val)) return `${val.length} 件`;
   if (Array.isArray(val)) return val.join(', ');
   return String(val);

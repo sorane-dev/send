@@ -1653,24 +1653,58 @@ export async function dispatchDeliveryRelay(
       const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
       token = decoder.decode(await readBody(request, ONLINE_FORM_TOKEN_MAX_BYTES));
       if (await onlineFormDigest(token) !== target.digest) return jsonResponse({ error: 'form_digest_mismatch' }, 400);
-      const prefix = 'sorane-spot:';
-      if (!token.startsWith(prefix) || !/^[A-Za-z0-9_-]+$/.test(token.slice(prefix.length))) {
+      const spotPrefix = 'sorane-spot:';
+      const portalPrefix = 'sorane-portal:';
+      const isPortal = token.startsWith(portalPrefix);
+      const isSpot = token.startsWith(spotPrefix);
+      if (!isSpot && !isPortal) {
+        return jsonResponse({ error: 'invalid_signed_form' }, 400);
+      }
+      const prefix = isPortal ? portalPrefix : spotPrefix;
+      if (!/^[A-Za-z0-9_-]+$/.test(token.slice(prefix.length))) {
         return jsonResponse({ error: 'invalid_signed_form' }, 400);
       }
       const signed = await verifyCoseSign1(base64UrlDecodeBytes(token.slice(prefix.length)),
         publicJwkFromDidJwk(auth.did), undefined, activeAgilityPolicy);
       const form = JSON.parse(decoder.decode(signed.payload));
       const manifest = await store.getManifest(target.owner);
-      if (signed.kid !== `${auth.did}#root` || form?.schema !== 'sorane.spot.form.v2' || form.receiverDid !== auth.did
-        || !form.procedure || manifest?.subject_did !== auth.did || manifest.relays.length !== 1
-        || manifest.relays[0]?.url !== form.relay || !['cloudflare', 'custom'].includes(manifest.relays[0].provider)) {
-        return jsonResponse({ error: 'invalid_form_recipient' }, 400);
+      if (isPortal) {
+        const hasInlineFaqs = Array.isArray(form.faqs) && form.faqs.length > 0;
+        const faqPackRef = form?.faq_pack_ref && typeof form.faq_pack_ref === 'object' && !Array.isArray(form.faq_pack_ref)
+          ? form.faq_pack_ref as Record<string, unknown>
+          : null;
+        const hasValidFaqPackRef = Boolean(
+          faqPackRef
+          && typeof faqPackRef.url === 'string' && /^https?:\/\/.+/.test(faqPackRef.url)
+          && typeof faqPackRef.sha256 === 'string' && /^[a-f0-9]{64}$/.test(faqPackRef.sha256),
+        );
+        if (signed.kid !== `${auth.did}#root`
+          || form?.schema !== 'sorane.procedure.portal.v1'
+          || form.organizer_did !== auth.did
+          || !Array.isArray(form.procedures) || form.procedures.length === 0
+          || !Array.isArray(form.faqs) || (!hasInlineFaqs && !hasValidFaqPackRef)
+          || manifest?.subject_did !== auth.did
+          || manifest.relays.length !== 1
+          || !['cloudflare', 'custom'].includes(manifest.relays[0].provider)) {
+          return jsonResponse({ error: 'invalid_form_recipient' }, 400);
+        }
+        const expires = form.expires_at;
+        if (!Number.isSafeInteger(expires) || expires <= nowSec) {
+          return jsonResponse({ error: 'expired_form' }, 400);
+        }
+        expiresAt = Math.min(nowMs + ONLINE_FORM_TTL_MS, expires * 1000);
+      } else {
+        if (signed.kid !== `${auth.did}#root` || form?.schema !== 'sorane.spot.form.v2' || form.receiverDid !== auth.did
+          || !form.procedure || manifest?.subject_did !== auth.did || manifest.relays.length !== 1
+          || manifest.relays[0]?.url !== form.relay || !['cloudflare', 'custom'].includes(manifest.relays[0].provider)) {
+          return jsonResponse({ error: 'invalid_form_recipient' }, 400);
+        }
+        const expires = form.expiresAt;
+        if (expires !== undefined && (!Number.isSafeInteger(expires) || expires <= nowSec)) {
+          return jsonResponse({ error: 'expired_form' }, 400);
+        }
+        expiresAt = Math.min(nowMs + ONLINE_FORM_TTL_MS, (expires ?? Infinity) * 1000);
       }
-      const expires = form.expiresAt;
-      if (expires !== undefined && (!Number.isSafeInteger(expires) || expires <= nowSec)) {
-        return jsonResponse({ error: 'expired_form' }, 400);
-      }
-      expiresAt = Math.min(nowMs + ONLINE_FORM_TTL_MS, (expires ?? Infinity) * 1000);
       if (expiresAt <= nowMs) return jsonResponse({ error: 'expired_form' }, 400);
     } catch (error) {
       return error instanceof BodyTooLargeError
