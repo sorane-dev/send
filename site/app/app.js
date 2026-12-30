@@ -49,6 +49,7 @@ import {
   startCameraQrScanner,
 } from '../spot/qr.js';
 import { createAttachmentManager } from './attachments.js';
+import { createPortalUi } from './portal-ui.js';
 import { createResponsesUi, triggerPrint } from './responses-ui.js';
 import {
   buildProcedureMarkdownFromRows,
@@ -96,6 +97,7 @@ const EXPIRY_FORMAT = new Intl.DateTimeFormat('ja-JP', {
 const state = {
   identity: null,
   rosters: {},
+  portals: {},
   procedureTemplates: [],
   backupMeta: {
     lastBackupAt: null,
@@ -243,6 +245,7 @@ function snapshot({ backup = false } = {}) {
     identity: state.identity,
     contacts: state.contacts,
     rosters: state.rosters,
+    portals: state.portals,
     procedureTemplates: state.procedureTemplates,
     backupMeta: state.backupMeta,
     ...(!backup ? { mdocSessions: state.mdocSessions } : {}),
@@ -254,6 +257,7 @@ function snapshot({ backup = false } = {}) {
 function applySnapshot(parsed) {
   state.identity = parsed.identity;
   state.rosters = parsed.rosters && typeof parsed.rosters === 'object' ? parsed.rosters : {};
+  state.portals = parsed.portals && typeof parsed.portals === 'object' ? parsed.portals : {};
   state.procedureTemplates = Array.isArray(parsed.procedureTemplates) ? parsed.procedureTemplates : [];
   state.backupMeta = normalizeBackupMeta(parsed.backupMeta);
   state.contacts = parsed.contacts && typeof parsed.contacts === 'object' ? parsed.contacts : {};
@@ -920,6 +924,7 @@ function renderHome() {
     li.append(head, stats, actions);
     list.append(li);
   }
+  renderHomePortals();
   renderBackupStatus();
 }
 
@@ -1227,6 +1232,8 @@ const {
   renderWorkspace,
   buildAttachmentCard,
   revokeDetailBlobUrls,
+  downloadText,
+  copyToClipboard,
 });
 
 // ============================================================================
@@ -1842,7 +1849,22 @@ function bindEvents() {
       toast(err.message || '再登録に失敗しました', 'err');
     }
   });
+  bindPortalEvents();
 }
+
+const {
+  renderHomePortals,
+  bindPortalEvents,
+} = createPortalUi({
+  $,
+  state,
+  sortedRosters,
+  saveState,
+  toast,
+  copyToClipboard,
+  triggerPrint,
+  EXPIRY_FORMAT,
+});
 
 async function boot() {
   bindEvents();

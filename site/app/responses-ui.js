@@ -2,6 +2,7 @@
 // Responses ledger UI, duplicate merge, supply check-in, evacuee pass print,
 // entry detail modal, and correction/resubmission review flow for /app/.
 
+import { generateSigningKeyPair } from './protocol/delivery-envelope.js';
 import { DEFAULT_PUBLIC_RELAY_URL } from './protocol/findability.js';
 import { ONLINE_FORM_PAGE } from './protocol/online-form.js';
 import { isCorrectionRequestId } from './protocol/online-form-link.js';
@@ -19,6 +20,10 @@ import {
   SAFETY_DISCLOSURE_PROTECTED,
   summarizeRoster,
 } from './protocol/roster.js';
+import {
+  createLocalWebCryptoSdJwtSigner,
+  issueSdJwtFromRosterEntry,
+} from './protocol/sdjwt-issuer.js';
 import { drawQrCode } from '../spot/qr.js';
 import {
   entryPrimaryName,
@@ -54,6 +59,8 @@ export function createResponsesUi(deps) {
     renderWorkspace,
     buildAttachmentCard,
     revokeDetailBlobUrls,
+    downloadText,
+    copyToClipboard,
   } = deps;
 
   let selectedPassPrintSize = 'a4';
@@ -563,6 +570,253 @@ export function createResponsesUi(deps) {
     renderWorkspace();
   }
 
+  function findSdJwtCredentialTemplate(rec) {
+    const templates = rec?.roster?.credential_templates || [];
+    return templates.find((t) => t?.formats?.includes('dc+sd-jwt') && t?.sd_jwt) || null;
+  }
+
+  function buildWalletExportArtifact(rec, tpl, signed) {
+    const expiresDate = new Date(signed.expiresAt).toISOString().slice(0, 10);
+    return {
+      schema: 'sorane.issued-credential.v1',
+      id: signed.credentialId,
+      title: `${rec.roster.title}（デジタル証明書）`,
+      issuer_name: state.identity?.displayName || '窓口担当',
+      issuer_did: state.identity?.did || '',
+      format: 'dc+sd-jwt',
+      template_id: tpl.template_id,
+      vct: signed.vct,
+      ...(tpl.mdoc?.doctype ? { doctype: tpl.mdoc.doctype } : {}),
+      issued_at: new Date(signed.issuedAt).toISOString(),
+      expires_at: expiresDate,
+      claims: signed.claims,
+      sd_jwt: signed.sdJwtCompact,
+      disclosures: signed.disclosures,
+    };
+  }
+
+  function renderDetailVcBox(rec, entry, entries) {
+    const box = $('detail-vc-box');
+    if (!box) return;
+    box.replaceChildren();
+    const tpl = findSdJwtCredentialTemplate(rec);
+    if (!tpl) {
+      box.className = 'detail-vc-box hidden';
+      return;
+    }
+
+    const issuedRef = (entry.issued_credentials || []).find(
+      (c) => c.status === 'active' && c.template_id === tpl.template_id && c.format === 'dc+sd-jwt',
+    );
+    const storedArtifact = issuedRef && rec.procedureCredentials?.[issuedRef.credential_id];
+
+    const heading = document.createElement('strong');
+    heading.textContent = storedArtifact
+      ? `🪪 デジタル証明書（VC）発行済み`
+      : `🪪 デジタル証明書（SD-JWT VC）の発行`;
+    box.append(heading);
+
+    if (storedArtifact) {
+      box.className = 'detail-vc-box is-issued';
+      const meta = document.createElement('p');
+      meta.className = 'small';
+      meta.textContent = `証明書 ID: ${storedArtifact.id || issuedRef.credential_id} / VCT: ${storedArtifact.vct || tpl.sd_jwt.vct}`;
+      box.append(meta);
+
+      const claimEntries = Object.entries(storedArtifact.claims || {});
+      if (claimEntries.length > 0) {
+        const claimsP = document.createElement('p');
+        claimsP.className = 'small muted';
+        claimsP.textContent = `証明項目: ${claimEntries.map(([k, v]) => `${k}=${String(v)}`).join(' · ')}`;
+        box.append(claimsP);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'btn-row';
+      const dlBtn = document.createElement('button');
+      dlBtn.type = 'button';
+      dlBtn.id = 'btn-detail-download-vc';
+      dlBtn.className = 'btn primary small-btn';
+      dlBtn.textContent = '⬇ ウォレット取込ファイル（.sorane-vc.json）を保存';
+      dlBtn.addEventListener('click', () => {
+        downloadText(
+          `${storedArtifact.id || 'credential'}.sorane-vc.json`,
+          JSON.stringify(storedArtifact, null, 2),
+          'application/json;charset=utf-8',
+        );
+        toast('ウォレット取込用の証明書ファイルを保存しました', 'ok');
+      });
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn small-btn';
+      copyBtn.textContent = 'JSON をコピー';
+      copyBtn.addEventListener('click', () =>
+        copyToClipboard(JSON.stringify(storedArtifact, null, 2), '証明書 JSON をコピーしました'));
+      actions.append(dlBtn, copyBtn);
+      box.append(actions);
+      return;
+    }
+
+    box.className = 'detail-vc-box';
+    const allowedStatuses = rec.procedure?.template?.workflow?.issue_allowed_statuses || ['active'];
+    if (!allowedStatuses.includes(entry.status)) {
+      const note = document.createElement('p');
+      note.className = 'small muted';
+      note.textContent = `ステータスを「確認済み」に変更すると、この回答に対して署名付き SD-JWT VC（${tpl.template_id}）を発行できます。`;
+      box.append(note);
+      const approveBtn = document.createElement('button');
+      approveBtn.type = 'button';
+      approveBtn.id = 'btn-detail-approve-for-vc';
+      approveBtn.className = 'btn small-btn';
+      approveBtn.textContent = '確認済みに変更して発行準備';
+      approveBtn.addEventListener('click', async () => {
+        const ev = await createSignedRosterEvent({
+          rosterId: rec.roster.roster_id,
+          entryId: entry.entry_id,
+          actorSigning: state.identity.signing,
+          body: { kind: 'entry.status_changed', status: allowedStatuses[0] || 'active' },
+        });
+        rec.events.push(ev);
+        await saveState();
+        renderWorkspace();
+        const freshEntries = materializeRosterEntries(rec.roster, rec.events || []);
+        const freshEntry = freshEntries.find((e) => e.entry_id === entry.entry_id);
+        if (freshEntry) openEntryDetail(rec, freshEntry);
+      });
+      box.append(approveBtn);
+      return;
+    }
+
+    // Check for any missing review_fields / claim_map source fields so staff can enter them inline before signing
+    const reviewFieldsById = new Map((rec.procedure?.template?.review_fields || []).map((f) => [f.id, f]));
+    const claimSourceFields = Array.from(new Set(Object.values(tpl.sd_jwt.claim_map || {})));
+    const missingFields = claimSourceFields.filter((fid) => {
+      const val = entry.general_values[fid];
+      return val === undefined || val === null || String(val).trim() === '';
+    });
+
+    /** @type {Map<string, HTMLInputElement | HTMLSelectElement>} */
+    const extraInputs = new Map();
+    if (missingFields.length > 0) {
+      const intro = document.createElement('p');
+      intro.className = 'small muted';
+      intro.textContent = '証明書に含める審査項目を入力して発行します：';
+      box.append(intro);
+
+      for (const fid of missingFields) {
+        const rf = reviewFieldsById.get(fid);
+        const fieldWrap = document.createElement('div');
+        fieldWrap.className = 'field';
+        const label = document.createElement('label');
+        const inputId = `vc-review-field-${fid}`;
+        label.htmlFor = inputId;
+        label.textContent = rf?.label || fid;
+
+        let ctrl;
+        if (rf?.type === 'select' && Array.isArray(rf.options) && rf.options.length > 0) {
+          ctrl = document.createElement('select');
+          for (const opt of rf.options) {
+            const o = document.createElement('option');
+            o.value = opt;
+            o.textContent = opt;
+            ctrl.append(o);
+          }
+        } else {
+          ctrl = document.createElement('input');
+          ctrl.type = rf?.type === 'date' ? 'date' : 'text';
+          if (fid === 'issuing_municipality') ctrl.value = state.identity?.displayName || '';
+          else if (fid === 'certificate_no') ctrl.value = `CERT-${entry.entry_id.slice(-6).toUpperCase()}`;
+          else if (fid === 'inspection_date' || fid === 'disaster_date' || fid === 'admitted_at') {
+            ctrl.value = new Date().toISOString().slice(0, 10);
+          }
+        }
+        ctrl.id = inputId;
+        extraInputs.set(fid, ctrl);
+        fieldWrap.append(label, ctrl);
+        box.append(fieldWrap);
+      }
+    }
+
+    const issueBtn = document.createElement('button');
+    issueBtn.type = 'button';
+    issueBtn.id = 'btn-detail-issue-vc';
+    issueBtn.className = 'btn primary small-btn';
+    issueBtn.textContent = '🪪 デジタル証明書（SD-JWT VC）を発行';
+    issueBtn.addEventListener('click', async () => {
+      issueBtn.disabled = true;
+      try {
+        // Persist any newly supplied review fields via signed entry.updated event
+        const updatedValues = {};
+        for (const [fid, ctrl] of extraInputs.entries()) {
+          const val = String(ctrl.value || '').trim();
+          if (val) updatedValues[fid] = val;
+        }
+        let targetEntry = entry;
+        if (Object.keys(updatedValues).length > 0) {
+          const updateEv = await createSignedRosterEvent({
+            rosterId: rec.roster.roster_id,
+            entryId: entry.entry_id,
+            actorSigning: state.identity.signing,
+            body: { kind: 'entry.updated', general_values: updatedValues },
+          });
+          rec.events.push(updateEv);
+          const refreshed = materializeRosterEntries(rec.roster, rec.events || []);
+          targetEntry = refreshed.find((e) => e.entry_id === entry.entry_id) || entry;
+        }
+
+        const signer = createLocalWebCryptoSdJwtSigner(
+          state.identity.did,
+          state.identity.signing.privateJwk,
+        );
+        const holderKp = await generateSigningKeyPair();
+        const alwaysDisclosed = (rec.procedure?.template?.credential?.claims || [])
+          .filter((c) => !c.selective_disclosure)
+          .map((c) => c.name);
+        const lastStatusIndex = entries.reduce(
+          (highest, row) => (row.issued_credentials || []).reduce(
+            (max, cred) => Math.max(max, cred.status_list_index ?? -1),
+            highest,
+          ),
+          -1,
+        );
+
+        const signed = await issueSdJwtFromRosterEntry(signer, {
+          roster: rec.roster,
+          entry: targetEntry,
+          templateId: tpl.template_id,
+          holderPublicJwk: holderKp.publicJwk,
+          alwaysDisclosedClaims: alwaysDisclosed,
+          statusListIndex: lastStatusIndex + 1,
+        });
+
+        const issueEv = await createSignedRosterEvent({
+          rosterId: rec.roster.roster_id,
+          entryId: entry.entry_id,
+          actorSigning: state.identity.signing,
+          body: { kind: 'entry.credential_issued', credential: signed.credentialRef },
+        });
+        rec.events.push(issueEv);
+
+        const artifact = buildWalletExportArtifact(rec, tpl, signed);
+        rec.procedureCredentials = {
+          ...(rec.procedureCredentials || {}),
+          [signed.credentialId]: artifact,
+        };
+        await saveState();
+        toast('署名付きデジタル証明書（SD-JWT VC）を発行しました', 'ok');
+        renderWorkspace();
+        const latestEntries = materializeRosterEntries(rec.roster, rec.events || []);
+        const latestEntry = latestEntries.find((e) => e.entry_id === entry.entry_id);
+        if (latestEntry) openEntryDetail(rec, latestEntry);
+      } catch (err) {
+        toast(err?.message || '証明書の発行に失敗しました', 'err');
+        issueBtn.disabled = false;
+      }
+    });
+    box.append(issueBtn);
+  }
+
   function openEntryDetail(rec, entry, reviewsArg = null) {
     revokeDetailBlobUrls();
     const entries = materializeRosterEntries(rec.roster, rec.events || []);
@@ -689,6 +943,8 @@ export function createResponsesUi(deps) {
       row.append(dt, dd);
       dl.append(row);
     }
+
+    renderDetailVcBox(rec, entry, entries);
 
     const checkins = entry.checkins || [];
     $('detail-checkins').textContent = checkins.length

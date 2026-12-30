@@ -49,6 +49,7 @@ export function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           { location: 'protocol/ai-assistant.ts' },
           { location: 'protocol/knowledge-pack.ts' },
           { location: 'protocol/roster.ts' },
+          { location: 'protocol/application-payload.ts' },
         ],
       },
       properties: [{ name: 'send:runtime', value: 'typescript-webcrypto' }],

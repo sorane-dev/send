@@ -3,7 +3,11 @@
 
 import { base64UrlDecode } from './protocol/cose-envelope.js';
 import { assessAttachmentSafety } from './protocol/file-safety.js';
-import { isRosterBlobFileValue, isRosterFileValue } from './protocol/roster.js';
+import {
+  isRosterBlobFileValue,
+  isRosterCredentialAttachmentValue,
+  isRosterFileValue,
+} from './protocol/roster.js';
 import { downloadSpotAttachmentBlob } from './protocol/spot-intake.js';
 import {
   downloadBlobFile,
@@ -69,6 +73,40 @@ export function createAttachmentManager({ getIdentity, toast }) {
   function buildAttachmentCard(fileVal) {
     const card = document.createElement('div');
     card.className = 'attachment-card';
+
+    if (isRosterCredentialAttachmentValue(fileVal)) {
+      const head = document.createElement('div');
+      head.className = 'attachment-card-head';
+      const meta = document.createElement('div');
+      meta.className = 'attachment-meta';
+      const titleEl = document.createElement('strong');
+      titleEl.textContent = `🪪 ${fileVal.label || 'デジタル証明書（VC 提示）'}`;
+      const fmtBadge = document.createElement('span');
+      fmtBadge.className = 'attachment-mime-badge';
+      fmtBadge.textContent = fileVal.format;
+      meta.append(titleEl, fmtBadge);
+      head.append(meta);
+      card.append(head);
+
+      if (fileVal.vct || fileVal.doctype) {
+        const typeEl = document.createElement('p');
+        typeEl.className = 'small muted';
+        typeEl.textContent = `種別: ${fileVal.vct || fileVal.doctype}`;
+        card.append(typeEl);
+      }
+      const claims = Object.entries(fileVal.disclosed_claims || {});
+      if (claims.length > 0) {
+        const list = document.createElement('ul');
+        list.className = 'small';
+        for (const [k, v] of claims) {
+          const li = document.createElement('li');
+          li.textContent = `${k}: ${String(v)}`;
+          list.append(li);
+        }
+        card.append(list);
+      }
+      return card;
+    }
 
     const head = document.createElement('div');
     head.className = 'attachment-card-head';

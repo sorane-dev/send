@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'sorane-send-app-';
-const CACHE_NAME = `${CACHE_PREFIX}v46`;
+const CACHE_NAME = `${CACHE_PREFIX}v47`;
 const ASSETS = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const ASSETS = [
   './app.js',
   './attachments.js',
   './create-form.js',
+  './portal-ui.js',
   './responses-ui.js',
   './roster-merge.js',
   './shared-utils.js',
@@ -25,6 +26,7 @@ const ASSETS = [
   '../spot/vendor/jsQR.js',
   './protocol/agent-delegation.js',
   './protocol/agent-oid4vp.js',
+  './protocol/application-payload.js',
   './protocol/base64url.js',
   './protocol/cose-envelope.js',
   './protocol/crypto-agility.js',
@@ -37,15 +39,20 @@ const ASSETS = [
   './protocol/ds5x1-profile.js',
   './protocol/file-safety.js',
   './protocol/findability.js',
+  './protocol/github-ownership.js',
   './protocol/git-mirror.js',
+  './protocol/knowledge-pack.js',
+  './protocol/mdoc-issuer.js',
   './protocol/ml-dsa.js',
   './protocol/oid4vp-mdoc.js',
   './protocol/online-form.js',
   './protocol/online-form-link.js',
   './protocol/procedure-guidance.js',
+  './protocol/procedure-portal.js',
   './protocol/procedure-template.js',
   './protocol/roster-identity-match.js',
   './protocol/roster.js',
+  './protocol/sdjwt-issuer.js',
   './protocol/spot-intake.js',
   './protocol/spot-oid4vp.js',
   './protocol/vendor/fn-dsa.mjs',
