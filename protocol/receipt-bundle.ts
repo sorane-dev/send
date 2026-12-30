@@ -49,6 +49,7 @@ export interface ReceiptLayerVerificationResult {
   receiptLevel?: string | null;
   docSha256?: string | null;
   tsVerified?: boolean;
+  tsPinned?: boolean;
   tsGenTime?: string | null;
   error?: string;
 }
@@ -175,6 +176,7 @@ export async function verifyReceiptLayer(params: {
     return { label, present: true, verified: false, alg, issuer: vc.issuer, error: 'doc_sha256 不一致' };
   }
   let tsVerified = false;
+  let tsPinned = false;
   let tsGenTime: string | null = null;
   const pqcTs = vc.evidence?.pqc_timestamp;
   if (pqcTs) {
@@ -195,6 +197,7 @@ export async function verifyReceiptLayer(params: {
       };
     }
     tsVerified = true;
+    tsPinned = Boolean(expectedTsaDid);
     tsGenTime = pqcTs.gen_time || null;
   }
   return {
@@ -207,6 +210,7 @@ export async function verifyReceiptLayer(params: {
     receiptLevel: typeof sub.receipt_level === 'string' ? sub.receipt_level : null,
     docSha256: typeof sub.doc_sha256 === 'string' ? sub.doc_sha256 : null,
     tsVerified,
+    tsPinned,
     tsGenTime,
   };
 }
@@ -286,17 +290,29 @@ export interface ReceiptCertificateOptions {
 
 function escapeMdCell(value: unknown): string {
   if (value === null || value === undefined || value === '') return '—';
-  return String(value).replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+  return String(value)
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/`/g, '\\`');
+}
+
+function sanitizeHeadingText(value: string): string {
+  return value.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim();
 }
 
 function yamlQuoted(value: string): string {
-  return JSON.stringify(value);
+  return JSON.stringify(value)
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
 }
 
 function shortenDid(did?: string | null): string {
   if (!did) return '—';
-  if (did.length <= 44) return `\`${did}\``;
-  return `\`${did.slice(0, 26)}…${did.slice(-12)}\``;
+  const clean = escapeMdCell(did);
+  if (clean.length <= 44) return `\`${clean}\``;
+  return `\`${clean.slice(0, 26)}…${clean.slice(-12)}\``;
 }
 
 export async function computeBytesSha256Hex(bytes: Uint8Array): Promise<string> {
@@ -312,7 +328,7 @@ export async function computeReceiptBundleSha256(bundle: ReceiptEvidenceBundle):
 
 export function renderReceiptEvidenceMarkdown(options: ReceiptCertificateOptions): string {
   const { bundle, report } = options;
-  const title = options.title?.trim() || 'soraneSend 送達・受領証明書（3層 PQC 証跡）';
+  const title = sanitizeHeadingText(options.title?.trim() || 'soraneSend 送達・受領証明書（3層 PQC 証跡）');
   const generatedAt = options.generatedAtIso || new Date().toISOString();
   const statusBadge = report.allThreeLayersVerified
     ? '3層すべて検証済み（PASS）'
@@ -352,7 +368,7 @@ export function renderReceiptEvidenceMarkdown(options: ReceiptCertificateOptions
   const layerRows = report.layers.map((layer) => {
     const state = layer.verified ? 'PASS' : layer.present ? 'FAIL' : '未発行';
     const tsCol = layer.tsVerified
-      ? `TSA検証済 (${escapeMdCell(layer.tsGenTime || 'OK')})`
+      ? `${layer.tsPinned ? 'TSA検証済' : '時刻署名一致（TSA未ピン留め）'} (${escapeMdCell(layer.tsGenTime || 'OK')})`
       : '—';
     const noteParts: string[] = [];
     if (layer.receiptLevel) noteParts.push(`level=${layer.receiptLevel}`);
@@ -399,10 +415,14 @@ export function renderReceiptEvidenceMarkdown(options: ReceiptCertificateOptions
     );
   }
 
+  const safeProfile = /^[a-z0-9-]+$/i.test(report.profile) ? report.profile : 'gov-pqc-2027';
+  const safeDocSha = bundle.doc_sha256 && /^[0-9a-f]{64}$/i.test(bundle.doc_sha256)
+    ? bundle.doc_sha256.toLowerCase()
+    : undefined;
   const verifyCmdParts = [
     'send-client receipt-verify receipt-bundle.json',
-    `--profile ${report.profile}`,
-    ...(bundle.doc_sha256 ? [`--doc-sha256 ${bundle.doc_sha256}`] : []),
+    `--profile ${safeProfile}`,
+    ...(safeDocSha ? [`--doc-sha256 ${safeDocSha}`] : []),
     '--require-all-layers',
   ];
 

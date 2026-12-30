@@ -23,7 +23,16 @@ import {
   verifySignedManifest,
   type EndpointManifest,
 } from './delivery-envelope.js';
-import { type DeliveryReceiptCredential, type SubmissionReceiptSubject } from './delivery-receipt.js';
+import {
+  verifyDeliveryReceiptCredential,
+  type DeliveryReceiptCredential,
+  type SubmissionReceiptSubject,
+} from './delivery-receipt.js';
+import {
+  COMPAT_DEFAULT_PROFILE,
+  GOV_PQC_2027_PROFILE,
+  toAgilityPolicy,
+} from './ds5x1-profile.js';
 import {
   resolveOrganizationWellKnown,
   selectDepartmentEndpoint,
@@ -254,6 +263,26 @@ export async function sealAndSubmitSiteContact(
   if (!firstSuccess) {
     const firstErr = delivered.failed[0]?.error || 'Delivery to soraneSend relay failed';
     throw new Error(firstErr);
+  }
+  if (firstSuccess.submissionReceipt) {
+    const receipt = firstSuccess.submissionReceipt;
+    if (receipt.credentialSubject?.envelope_id !== delivered.envelopeId) {
+      throw new Error('Relay returned L1 submission receipt with mismatched envelope_id');
+    }
+    const verifyPolicy = toAgilityPolicy(
+      options.signingAlg === 'ES256' ? COMPAT_DEFAULT_PROFILE : GOV_PQC_2027_PROFILE,
+    );
+    const verifiedReceipt = await verifyDeliveryReceiptCredential(
+      receipt,
+      undefined,
+      verifyPolicy,
+      { requireMint: true },
+    );
+    if (!verifiedReceipt.valid) {
+      throw new Error(
+        `Relay returned invalid L1 submission receipt: ${verifiedReceipt.reason || 'signature verification failed'}`,
+      );
+    }
   }
   return {
     envelopeId: delivered.envelopeId,

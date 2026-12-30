@@ -192,3 +192,52 @@ test('normalizeReceiptInput rejects invalid JSON and unsupported schemas', () =>
     /envelope_id/,
   );
 });
+
+test('verifySiteReceiptEvidence prevents spoofed unsigned orgBinding, tracks tsPinned, and sanitizes certificate markdown', async () => {
+  const f = await makeSignedFixture();
+  const realOrg = await generateSigningKeyPair('ML-DSA-65');
+
+  // 1. Spoofed unsigned wrapper fields with attacker-signed L1 must NOT match realOrg
+  const spoofedBundle = structuredClone(f.bundle);
+  spoofedBundle.recipient_did = realOrg.did;
+  spoofedBundle.relay_issuer_did = f.relayKey.did;
+  spoofedBundle.sender_did = realOrg.did;
+  delete spoofedBundle.recipient_receipt;
+  delete spoofedBundle.delivery_receipt;
+
+  const spoofedRes = await verifySiteReceiptEvidence(spoofedBundle, {
+    profileName: 'gov-pqc-2027',
+    pinnedOrgDid: realOrg.did,
+  });
+  assert.equal(spoofedRes.orgBinding.status, 'mismatch');
+
+  // 2. Unpinned TSA vs pinned expectedTsaDid
+  const unpinnedRes = await verifySiteReceiptEvidence(f.bundle, {
+    profileName: 'gov-pqc-2027',
+  });
+  assert.equal(unpinnedRes.report.layers[0].tsVerified, true);
+  assert.equal(unpinnedRes.report.layers[0].tsPinned, false);
+  assert.match(unpinnedRes.certificateMarkdown, /TSA未ピン留め/);
+
+  const pinnedRes = await verifySiteReceiptEvidence(f.bundle, {
+    profileName: 'gov-pqc-2027',
+    expectedTsaDid: f.tsaKey.did,
+  });
+  assert.equal(pinnedRes.report.layers[0].tsVerified, true);
+  assert.equal(pinnedRes.report.layers[0].tsPinned, true);
+  assert.match(pinnedRes.certificateMarkdown, /TSA検証済/);
+
+  // 3. Markdown escaping of backticks/newlines and rejecting non-hex doc_sha256 in shell snippet
+  const injectedBundle = structuredClone(f.bundle);
+  injectedBundle.doc_sha256 = 'deadbeef; rm -rf /';
+  injectedBundle.envelope_id = 'env`id`\n|injected|';
+  const mdRes = await verifySiteReceiptEvidence(injectedBundle, {
+    profileName: 'gov-pqc-2027',
+    organization: 'Org `evil`\n# Heading',
+  });
+  const shBlock = /```sh\n([\s\S]*?)\n```/.exec(mdRes.certificateMarkdown)?.[1] ?? '';
+  assert.doesNotMatch(shBlock, /rm -rf/);
+  assert.doesNotMatch(shBlock, /--doc-sha256/);
+  assert.doesNotMatch(mdRes.certificateMarkdown, /\n# Heading/);
+  assert.match(mdRes.certificateMarkdown, /\\`id\\`/);
+});

@@ -97,7 +97,7 @@ export async function fetchRelayChallenge(
   const base = normalizeRelayBase(relayBaseUrl);
   const query = new URLSearchParams({ recipient_bucket: recipientBucket });
   if (purpose) query.set('purpose', purpose);
-  const response = await fetchImpl(`${base}/challenge?${query}`);
+  const response = await fetchImpl(`${base}/challenge?${query}`, { redirect: 'error' });
   if (!response.ok) throw new Error(`Challenge request failed: ${response.status}`);
   const { nonce } = await response.json() as { nonce?: unknown };
   if (typeof nonce !== 'string' || !nonce || nonce.length > 256) throw new Error('Invalid relay challenge');
@@ -151,6 +151,7 @@ export async function deliverEnvelopeToRelays(
       const res = options.binary
         ? await fetchImpl(endpoint, {
             method: 'POST',
+            redirect: 'error',
             headers: {
               'content-type': 'application/cose',
               'x-delivery-recipient-bucket': bucket,
@@ -165,6 +166,7 @@ export async function deliverEnvelopeToRelays(
           })
         : await fetchImpl(endpoint, {
             method: 'POST',
+            redirect: 'error',
             headers: { 'content-type': 'application/json', ...authHeaders, ...intakeHeaders },
             body: JSON.stringify({
               recipient_bucket: bucket,

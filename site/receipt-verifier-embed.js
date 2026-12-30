@@ -126,7 +126,11 @@ function renderResult(mount, res, ja) {
   const layerRows = report.layers.map((layer) => {
     const state = layer.verified ? 'PASS' : layer.present ? 'FAIL' : (ja ? '未発行' : 'Absent');
     const stateClass = layer.verified ? 'srv-ok' : layer.present ? 'srv-ng' : 'srv-muted';
-    const ts = layer.tsVerified ? `TSA OK (${layer.tsGenTime || ''})` : '—';
+    const ts = layer.tsVerified
+      ? `${layer.tsPinned
+        ? (ja ? 'TSA検証済' : 'TSA verified')
+        : (ja ? '時刻署名一致（TSA未ピン留め）' : 'Timestamp sig ok (TSA unpinned)')} (${layer.tsGenTime || ''})`
+      : '—';
     const note = [
       layer.receiptLevel ? `level=${layer.receiptLevel}` : '',
       layer.docSha256 ? `doc=${layer.docSha256.slice(0, 14)}…` : '',
@@ -215,6 +219,7 @@ export function attachSendReceiptVerifiers(root = document) {
         const res = await verifySiteReceiptEvidence(currentReceiptText, {
           profileName: profileSelect ? profileSelect.value : 'gov-pqc-2027',
           pinnedOrgDid: container.dataset.sendDid || undefined,
+          expectedTsaDid: container.dataset.tsaDid || undefined,
           organization: container.dataset.siteTitle || undefined,
           originalDocBytes: currentDocBytes,
         });

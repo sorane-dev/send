@@ -210,4 +210,30 @@ test('sealAndSubmitSiteContact delivers PQC E2EE inquiry + attachment under gov-
       ),
     /pinned key_hash/,
   );
+
+  // Forged L1 submission_receipt returned by a malicious relay must fail closed
+  const forgedReceiptFetch = async (input, init = {}) => {
+    const res = await fetchImpl(input, init);
+    const reqUrl = String(input instanceof Request ? input.url : input);
+    if (reqUrl.endsWith('/submit') && res.ok) {
+      const json = await res.json();
+      if (json.submission_receipt?.credentialSubject) {
+        json.submission_receipt.credentialSubject.envelope_id = 'f'.repeat(64);
+      }
+      return new Response(JSON.stringify(json), {
+        status: res.status,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return res;
+  };
+  await assert.rejects(
+    () =>
+      sealAndSubmitSiteContact(
+        { domain: 'org-b.example.jp', department: 'intake', pinnedKeyHash: deptKeyHash },
+        { email: 'x@example.jp', subject: 's', body: 'b', consent: true },
+        { fetchImpl: forgedReceiptFetch },
+      ),
+    /submission receipt/i,
+  );
 });

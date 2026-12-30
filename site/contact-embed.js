@@ -86,9 +86,9 @@ export function attachSoraneSendContactForms(root = document) {
         const customFetch = (url, init) => {
           const u = new URL(String(url));
           if (u.pathname === '/.well-known/sorane-send.json' && u.hostname === target.domain) {
-            return fetch('/.well-known/sorane-send.json', { ...init, credentials: 'omit' });
+            return fetch('/.well-known/sorane-send.json', { ...init, credentials: 'omit', redirect: 'error' });
           }
-          return fetch(url, { ...init, credentials: 'omit' });
+          return fetch(url, { ...init, credentials: 'omit', redirect: 'error' });
         };
 
         const res = await sealAndSubmitSiteContact(

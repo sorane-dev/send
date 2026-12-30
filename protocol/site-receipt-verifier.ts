@@ -208,7 +208,9 @@ export function renderPrintableReceiptCertificateHtml(params: {
   const layerRows = report.layers
     .map((layer) => {
       const state = layer.verified ? 'PASS' : layer.present ? 'FAIL' : '未発行';
-      const ts = layer.tsVerified ? `TSA検証済 (${layer.tsGenTime || 'OK'})` : '—';
+      const ts = layer.tsVerified
+        ? `${layer.tsPinned ? 'TSA検証済' : '時刻署名一致（TSA未ピン留め）'} (${layer.tsGenTime || 'OK'})`
+        : '—';
       const note = [
         layer.receiptLevel ? `level=${layer.receiptLevel}` : '',
         layer.docSha256 ? `doc=${layer.docSha256.slice(0, 16)}…` : '',
@@ -289,6 +291,7 @@ export async function verifySiteReceiptEvidence(
     profileName?: string;
     pinnedRelayIssuerDid?: string;
     expectedRecipientDid?: string;
+    expectedTsaDid?: string;
     pinnedOrgDid?: string;
     originalDocBytes?: Uint8Array;
     organization?: string;
@@ -317,6 +320,7 @@ export async function verifySiteReceiptEvidence(
     profileName: options.profileName,
     ...(options.pinnedRelayIssuerDid ? { pinnedRelayIssuerDid: options.pinnedRelayIssuerDid } : {}),
     ...(options.expectedRecipientDid ? { expectedRecipientDid: options.expectedRecipientDid } : {}),
+    ...(options.expectedTsaDid ? { expectedTsaDid: options.expectedTsaDid } : {}),
     ...(expectedDocSha256 ? { expectedDocSha256 } : {}),
   });
 
@@ -329,12 +333,27 @@ export async function verifySiteReceiptEvidence(
   let orgBinding: OrganizationBindingResult = { status: 'unpinned' };
   const pinnedOrg = options.pinnedOrgDid?.trim();
   if (pinnedOrg) {
-    if (bundle.recipient_did === pinnedOrg || bundle.recipient_receipt?.issuer === pinnedOrg) {
+    const l1Verified = report.layers[0].verified;
+    const l2Verified = report.layers[1].verified;
+    const l3Verified = report.layers[2].verified;
+    const l1Sub = bundle.submission_receipt?.credentialSubject as Record<string, unknown> | undefined;
+    const l2Sub = bundle.delivery_receipt?.credentialSubject as Record<string, unknown> | undefined;
+    const l3Sub = bundle.recipient_receipt?.credentialSubject as Record<string, unknown> | undefined;
+
+    if (l3Verified && bundle.recipient_receipt?.issuer === pinnedOrg) {
       orgBinding = { status: 'matched', matchedRole: 'recipient_did', expectedDid: pinnedOrg };
-    } else if (bundle.relay_issuer_did === pinnedOrg || bundle.submission_receipt?.issuer === pinnedOrg) {
+    } else if (
+      (l1Verified && bundle.submission_receipt?.issuer === pinnedOrg)
+      || (l2Verified && bundle.delivery_receipt?.issuer === pinnedOrg)
+    ) {
       orgBinding = { status: 'matched', matchedRole: 'relay_issuer_did', expectedDid: pinnedOrg };
-    } else if (bundle.sender_did === pinnedOrg) {
+    } else if (l3Verified && l3Sub?.sender_did === pinnedOrg) {
       orgBinding = { status: 'matched', matchedRole: 'sender_did', expectedDid: pinnedOrg };
+    } else if (
+      (l1Verified && l1Sub?.recipient_did === pinnedOrg)
+      || (l2Verified && l2Sub?.recipient_did === pinnedOrg)
+    ) {
+      orgBinding = { status: 'matched', matchedRole: 'recipient_did', expectedDid: pinnedOrg };
     } else {
       orgBinding = { status: 'mismatch', expectedDid: pinnedOrg };
     }
