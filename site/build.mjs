@@ -758,6 +758,28 @@ const assetLinks = [{
   target: { namespace: 'android_app', package_name: 'dev.sorane.send', sha256_cert_fingerprints: androidSigners },
 }];
 
+// Apple App ID (<TeamID>.<BundleID>) for iOS/macOS Universal Links & WebCredentials.
+const appleAppId = (process.env.SEND_APPLE_APP_ID?.trim() || 'B9XQU4JP48.dev.sorane.send');
+if (!/^[A-Z0-9]{10}\.[A-Za-z0-9.-]+$/.test(appleAppId)) {
+  throw new Error('SEND_APPLE_APP_ID must match <10-char TeamID>.<BundleID>');
+}
+const appleAppSiteAssociation = {
+  applinks: {
+    details: [{
+      appIDs: [appleAppId],
+      components: [
+        { '/': '/app/guide/*', comment: 'Signed Procedure Portal & Concierge deep links' },
+        { '/': '/app/guide', comment: 'Procedure Portal root' },
+        { '/': '/app/form/*', comment: 'Online E2EE form links' },
+        { '/': '/app/form', comment: 'Online E2EE form root' },
+        { '/': '/spot/*', comment: 'Spot intake links' },
+        { '/': '/spot', comment: 'Spot intake root' },
+      ],
+    }],
+  },
+  webcredentials: { apps: [appleAppId] },
+};
+
 const securityTxt = [
   'Contact: mailto:security@sorane.dev',
   'Contact: https://send.sorane.dev/legal/abuse/',
@@ -870,6 +892,7 @@ await Promise.all([
     '404.html': notFoundEn,
     [apiCatalogPath.slice(1)]: JSON.stringify(apiCatalog, null, 2) + '\n',
     '.well-known/assetlinks.json': JSON.stringify(assetLinks, null, 2) + '\n',
+    '.well-known/apple-app-site-association': JSON.stringify(appleAppSiteAssociation, null, 2) + '\n',
     '.well-known/security.txt': securityTxt,
     'llms.txt': llms,
     'sitemap.xml': '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -894,6 +917,7 @@ await Promise.all([
       '  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n' +
       `  Link: <${apiCatalogPath}>; rel="api-catalog"\n` +
       `${apiCatalogPath}\n  Content-Type: application/linkset+json; profile="${apiCatalogProfile}"\n` +
+      '/.well-known/apple-app-site-association\n  Content-Type: application/json\n' +
       `${protocolSchemaPath}\n  Content-Type: application/schema+json\n` +
       '/\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +

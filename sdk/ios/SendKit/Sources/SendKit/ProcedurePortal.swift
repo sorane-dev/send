@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 
 private let portalSendHost = "send.sorane.dev"
-private let defaultPortalRelay = "https://\(portalSendHost)/api/delivery/v1"
+public let defaultPortalRelay = "https://\(portalSendHost)/api/delivery/v1"
 private let portalSchema = "sorane.procedure.portal.v1"
 private let portalPointerSchema = "sorane.procedure.portal.pointer.v1"
 private let portalPointerWellKnownPath = "/.well-known/sorane-portal.json"
