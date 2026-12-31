@@ -38,7 +38,45 @@ import {
 export type DeliveryReceiptType =
   | 'SubmissionReceiptCredential'
   | 'RelayDeliveryReceiptCredential'
-  | 'RecipientReceiptCredential';
+  | 'RecipientReceiptCredential'
+  | 'ComplianceReceiptCredential';
+
+export type ComplianceAttestationStage =
+  | 'received'
+  | 'verified'
+  | 'formally_submitted';
+
+export interface ComplianceSchemaBinding {
+  role: string;
+  url: string;
+  sha256: string;
+}
+
+export interface ComplianceRulesetBinding {
+  regime: string;
+  baseline: string;
+  release: string;
+  version: string;
+  profile: string;
+  profile_sha256: string;
+  schema_url: string;
+  schema_sha256: string;
+}
+
+export interface ComplianceReceiptSubject {
+  id?: string;
+  envelope_id: string;
+  submission_id: string;
+  evidence_bundle_manifest_sha256: string;
+  ruleset: ComplianceRulesetBinding;
+  verified_schemas: ComplianceSchemaBinding[];
+  validation_passed: boolean;
+  validation_report_sha256?: string;
+  attested_stage: ComplianceAttestationStage;
+  recipient_did?: string;
+  sender_did?: string;
+  verified_at?: number;
+}
 
 export interface PqcTimestampEvidence {
   token: string;
@@ -285,10 +323,70 @@ function isOptNonNegNumber(obj: Record<string, unknown>, key: string): boolean {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
+function isHexSha256(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-fA-F]{64}$/.test(value);
+}
+
+export function validateComplianceReceiptSubject(
+  subject: Record<string, unknown>,
+): string | null {
+  if (!isNonEmptyString(subject.envelope_id)) return 'missing_envelope_id';
+  if (!isNonEmptyString(subject.submission_id)) return 'missing_submission_id';
+  if (!isHexSha256(subject.evidence_bundle_manifest_sha256)) return 'invalid_manifest_sha256';
+  const ruleset = subject.ruleset;
+  if (!ruleset || typeof ruleset !== 'object' || Array.isArray(ruleset)) {
+    return 'invalid_ruleset';
+  }
+  const rs = ruleset as Record<string, unknown>;
+  if (
+    !isNonEmptyString(rs.regime)
+    || !isNonEmptyString(rs.baseline)
+    || !isNonEmptyString(rs.release)
+    || !isNonEmptyString(rs.version)
+    || !isNonEmptyString(rs.profile)
+    || !isNonEmptyString(rs.schema_url)
+    || !isHexSha256(rs.profile_sha256)
+    || !isHexSha256(rs.schema_sha256)
+  ) {
+    return 'invalid_ruleset';
+  }
+  if (typeof subject.validation_passed !== 'boolean') return 'invalid_validation_passed';
+  if (
+    'validation_report_sha256' in subject
+    && subject.validation_report_sha256 !== undefined
+    && !isHexSha256(subject.validation_report_sha256)
+  ) {
+    return 'invalid_validation_report_sha256';
+  }
+  const schemas = subject.verified_schemas;
+  if (!Array.isArray(schemas)) return 'invalid_verified_schemas';
+  for (const item of schemas) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return 'invalid_verified_schemas';
+    const entry = item as Record<string, unknown>;
+    if (!isNonEmptyString(entry.role) || !isNonEmptyString(entry.url) || !isHexSha256(entry.sha256)) {
+      return 'invalid_verified_schemas';
+    }
+  }
+  const stage = subject.attested_stage;
+  if (stage !== 'received' && stage !== 'verified' && stage !== 'formally_submitted') {
+    return 'invalid_attested_stage';
+  }
+  if ((stage === 'verified' || stage === 'formally_submitted') && schemas.length === 0) {
+    return 'missing_verified_schemas';
+  }
+  if (stage === 'formally_submitted' && subject.validation_passed !== true) {
+    return 'formal_submission_requires_validation_pass';
+  }
+  return null;
+}
+
 function validateReceiptSubject(
   receiptType: DeliveryReceiptType,
   subject: Record<string, unknown>,
 ): string | null {
+  if (receiptType === 'ComplianceReceiptCredential') {
+    return validateComplianceReceiptSubject(subject);
+  }
   if (!isNonEmptyString(subject.envelope_id)) {
     return 'missing_envelope_id';
   }
@@ -375,7 +473,8 @@ export async function verifyDeliveryReceiptCredential(
   if (
     receiptType !== 'SubmissionReceiptCredential' &&
     receiptType !== 'RelayDeliveryReceiptCredential' &&
-    receiptType !== 'RecipientReceiptCredential'
+    receiptType !== 'RecipientReceiptCredential' &&
+    receiptType !== 'ComplianceReceiptCredential'
   ) {
     return { valid: false, issuerDid: '', receiptType: 'SubmissionReceiptCredential', reason: 'unsupported_receipt_type' };
   }
@@ -497,6 +596,27 @@ export async function issueAgentRecipientReceiptCredential(params: {
     issuerPrivateJwk: params.agentPrivateJwk,
     issuerPublicJwk: params.agentPublicJwk,
     issuedAtMs: verifiedAtMs,
+  });
+}
+
+export async function issueComplianceReceiptCredential(params: {
+  subject: ComplianceReceiptSubject;
+  issuerPrivateJwk: ReceiptSigningPrivateJwk | { kty: string; alg?: string; [key: string]: unknown };
+  issuerPublicJwk: P256PublicJwk | DeliveryPublicJwk;
+  issuedAtMs?: number;
+  evidence?: DeliveryReceiptEvidence;
+}): Promise<DeliveryReceiptCredential<ComplianceReceiptSubject>> {
+  const err = validateComplianceReceiptSubject(params.subject as unknown as Record<string, unknown>);
+  if (err) {
+    throw new Error(`Invalid ComplianceReceiptCredential subject: ${err}`);
+  }
+  return issueDeliveryReceiptCredential({
+    receiptType: 'ComplianceReceiptCredential',
+    subject: params.subject,
+    issuerPrivateJwk: params.issuerPrivateJwk,
+    issuerPublicJwk: params.issuerPublicJwk,
+    issuedAtMs: params.issuedAtMs,
+    evidence: params.evidence,
   });
 }
 

@@ -8,7 +8,10 @@ use crate::cose::{
     CoseError, CoseSigner, sign_cose_sign1, verify_cose_sign1,
 };
 use base64ct::{Base64UrlUnpadded, Encoding};
-use send_types::{DeliveryReceiptCredential, DidJwk, ReceiptLevel, ReceiptProof};
+use send_types::{
+    COMPLIANCE_RECEIPT_VC_TYPE, ComplianceAttestationStage, ComplianceReceiptSubject,
+    DeliveryReceiptCredential, DidJwk, ReceiptLevel, ReceiptProof,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha384};
@@ -46,10 +49,90 @@ fn opt_non_neg_number_field(obj: &serde_json::Map<String, Value>, key: &str) -> 
     }
 }
 
+fn is_hex_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_compliance_subject(
+    subject: &serde_json::Map<String, Value>,
+) -> Result<ComplianceReceiptSubject, CoseError> {
+    let parsed: ComplianceReceiptSubject = serde_json::from_value(Value::Object(subject.clone()))
+        .map_err(|e| {
+        CoseError::Malformed(format!("invalid compliance receipt subject: {e}"))
+    })?;
+    if parsed.envelope_id.trim().is_empty()
+        || parsed.submission_id.trim().is_empty()
+        || parsed.ruleset.regime.trim().is_empty()
+        || parsed.ruleset.baseline.trim().is_empty()
+        || parsed.ruleset.release.trim().is_empty()
+        || parsed.ruleset.version.trim().is_empty()
+        || parsed.ruleset.profile.trim().is_empty()
+        || parsed.ruleset.schema_url.trim().is_empty()
+    {
+        return Err(CoseError::Malformed(
+            "compliance receipt subject missing required identifier or ruleset field".into(),
+        ));
+    }
+    if !is_hex_sha256(&parsed.evidence_bundle_manifest_sha256)
+        || !is_hex_sha256(&parsed.ruleset.profile_sha256)
+        || !is_hex_sha256(&parsed.ruleset.schema_sha256)
+    {
+        return Err(CoseError::Malformed(
+            "compliance receipt subject contains invalid SHA-256 hex digest".into(),
+        ));
+    }
+    if let Some(ref rep_sha) = parsed.validation_report_sha256
+        && !is_hex_sha256(rep_sha)
+    {
+        return Err(CoseError::Malformed(
+            "compliance receipt validation_report_sha256 must be 64 hex characters".into(),
+        ));
+    }
+    for schema in &parsed.verified_schemas {
+        if schema.role.trim().is_empty()
+            || schema.url.trim().is_empty()
+            || !is_hex_sha256(&schema.sha256)
+        {
+            return Err(CoseError::Malformed(
+                "compliance receipt verified_schemas entry is invalid".into(),
+            ));
+        }
+    }
+    match parsed.attested_stage {
+        ComplianceAttestationStage::Received => {}
+        ComplianceAttestationStage::Verified => {
+            if parsed.verified_schemas.is_empty() {
+                return Err(CoseError::Malformed(
+                    "verified compliance receipt must list at least one verified_schemas entry"
+                        .into(),
+                ));
+            }
+        }
+        ComplianceAttestationStage::FormallySubmitted => {
+            if parsed.verified_schemas.is_empty() {
+                return Err(CoseError::Malformed(
+                    "formally_submitted compliance receipt must list verified_schemas".into(),
+                ));
+            }
+            if !parsed.validation_passed {
+                return Err(CoseError::Malformed(
+                    "formally_submitted compliance receipt requires validation_passed = true"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
 fn validate_receipt_subject(
     receipt_type: &str,
     subject: &serde_json::Map<String, Value>,
 ) -> Result<(), CoseError> {
+    if receipt_type == COMPLIANCE_RECEIPT_VC_TYPE {
+        validate_compliance_subject(subject)?;
+        return Ok(());
+    }
     if !non_empty_str_field(subject, "envelope_id") {
         return Err(CoseError::Malformed(
             "receipt subject missing envelope_id".into(),
@@ -234,6 +317,7 @@ pub fn verify_receipt_credential_with_policy(
             "SubmissionReceiptCredential"
                 | "RelayDeliveryReceiptCredential"
                 | "RecipientReceiptCredential"
+                | COMPLIANCE_RECEIPT_VC_TYPE
         )
     {
         return Err(CoseError::Malformed("invalid VC type".into()));
@@ -295,6 +379,49 @@ pub fn verify_receipt_credential_with_policy(
         return Err(CoseError::InvalidSignature);
     }
     Ok(())
+}
+
+/// Issue a signed `ComplianceReceiptCredential` binding the receipt to an exact
+/// ruleset version, schemas, evidence bundle manifest SHA-256, and attestation stage.
+pub fn issue_compliance_receipt_credential<S: CoseSigner + ?Sized>(
+    subject: &ComplianceReceiptSubject,
+    issuer: &S,
+    created_iso: &str,
+    evidence: Option<Value>,
+) -> Result<DeliveryReceiptCredential, CoseError> {
+    let subject_val =
+        serde_json::to_value(subject).map_err(|e| CoseError::Malformed(e.to_string()))?;
+    let subject_map = subject_val.as_object().ok_or_else(|| {
+        CoseError::Malformed("compliance receipt subject must be an object".into())
+    })?;
+    validate_compliance_subject(subject_map)?;
+    issue_receipt_credential(
+        COMPLIANCE_RECEIPT_VC_TYPE,
+        subject_val,
+        issuer,
+        created_iso,
+        evidence,
+    )
+}
+
+/// Verify a `ComplianceReceiptCredential` and return its strongly typed subject.
+pub fn verify_compliance_receipt_credential(
+    vc: &DeliveryReceiptCredential,
+    expected_issuer_did: Option<&DidJwk>,
+    agility_policy: Option<&AgilityPolicy>,
+    require_mint: bool,
+) -> Result<ComplianceReceiptSubject, CoseError> {
+    if vc.vc_type.get(1).map(String::as_str) != Some(COMPLIANCE_RECEIPT_VC_TYPE) {
+        return Err(CoseError::Malformed(
+            "expected ComplianceReceiptCredential VC type".into(),
+        ));
+    }
+    verify_receipt_credential_with_policy(vc, expected_issuer_did, agility_policy, require_mint)?;
+    let subject_map = vc
+        .credential_subject
+        .as_object()
+        .ok_or_else(|| CoseError::Malformed("invalid credentialSubject".into()))?;
+    validate_compliance_subject(subject_map)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -827,5 +954,135 @@ mod tests {
         let mut wrong_digest = digest.clone();
         wrong_digest[0] ^= 0xff;
         assert!(verify_pqc_timestamp_token(&ts, &wrong_digest, Some(tsa.did())).is_err());
+    }
+
+    #[test]
+    fn compliance_receipt_credential_enforces_stage_separation_and_pqc_binding() {
+        use crate::cose::SigningKeyPair;
+        use send_types::{ComplianceRulesetBinding, ComplianceSchemaBinding};
+
+        let issuer = SigningKeyPair::generate_ml_dsa_87().unwrap();
+        let policy = AgilityPolicy::cnsa2_strict();
+        let manifest_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let profile_sha = "e13a0a389274f6616732b6b84d929394b566b5ff6b957f972ad8cdd7627b9f7a";
+        let schema_sha = "0278f88e77ad8cecc1b80d7e4b93db86263a46feae474c49ad7e28db3bef20bc";
+        let sdr_schema_sha = "0bd2d1699d5f4d263a69123ef04ec1b68e98ae5b3221a681ece2e419d4c8ff70";
+
+        let base_ruleset = ComplianceRulesetBinding {
+            regime: "fedramp-cr26".into(),
+            baseline: "CR26".into(),
+            release: "CR26.v33".into(),
+            version: "33".into(),
+            profile: "20x-a".into(),
+            profile_sha256: profile_sha.into(),
+            schema_url:
+                "https://www.fedramp.gov/2026/sources/CR26.v33/fedramp-consolidated-rules.schema.json"
+                    .into(),
+            schema_sha256: schema_sha.into(),
+        };
+
+        // 1. Received stage allows empty verified_schemas and validation_passed = false.
+        let received_subject = ComplianceReceiptSubject {
+            id: Some(issuer.did().as_str().into()),
+            envelope_id: "env-cr26-001".into(),
+            submission_id: "sub-cr26-001".into(),
+            evidence_bundle_manifest_sha256: manifest_sha.into(),
+            ruleset: base_ruleset.clone(),
+            verified_schemas: vec![],
+            validation_passed: false,
+            validation_report_sha256: None,
+            attested_stage: ComplianceAttestationStage::Received,
+            recipient_did: Some(issuer.did().as_str().into()),
+            sender_did: None,
+            verified_at: Some(1_798_718_400),
+        };
+        let received_vc = issue_compliance_receipt_credential(
+            &received_subject,
+            &issuer,
+            "2026-12-31T12:00:00Z",
+            None,
+        )
+        .expect("issue received compliance receipt");
+        let parsed_r = verify_compliance_receipt_credential(
+            &received_vc,
+            Some(issuer.did()),
+            Some(&policy),
+            true,
+        )
+        .expect("verify received compliance receipt");
+        assert_eq!(
+            parsed_r.attested_stage,
+            ComplianceAttestationStage::Received
+        );
+        assert!(!parsed_r.validation_passed);
+
+        // 2. Verified stage requires non-empty verified_schemas.
+        let mut bad_verified = received_subject.clone();
+        bad_verified.attested_stage = ComplianceAttestationStage::Verified;
+        assert!(
+            issue_compliance_receipt_credential(
+                &bad_verified,
+                &issuer,
+                "2026-12-31T12:00:00Z",
+                None
+            )
+            .is_err()
+        );
+
+        // 3. FormallySubmitted requires validation_passed = true.
+        let mut bad_formal = bad_verified.clone();
+        bad_formal.attested_stage = ComplianceAttestationStage::FormallySubmitted;
+        bad_formal.verified_schemas = vec![ComplianceSchemaBinding {
+            role: "sdr".into(),
+            url: "https://fedramp.gov/schemas/fedramp-security-decision-record-schema-2026-06-24.json"
+                .into(),
+            sha256: sdr_schema_sha.into(),
+        }];
+        assert!(
+            issue_compliance_receipt_credential(&bad_formal, &issuer, "2026-12-31T12:00:00Z", None)
+                .is_err()
+        );
+
+        // 4. Valid FormallySubmitted passes issuance, verification, and rejects tampering.
+        let mut good_formal = bad_formal;
+        good_formal.validation_passed = true;
+        let formal_vc = issue_compliance_receipt_credential(
+            &good_formal,
+            &issuer,
+            "2026-12-31T12:01:00Z",
+            None,
+        )
+        .expect("issue formally submitted receipt");
+        let parsed_f = verify_compliance_receipt_credential(
+            &formal_vc,
+            Some(issuer.did()),
+            Some(&policy),
+            true,
+        )
+        .expect("verify formally submitted receipt");
+        assert_eq!(
+            parsed_f.attested_stage,
+            ComplianceAttestationStage::FormallySubmitted
+        );
+
+        let mut tampered = formal_vc;
+        tampered.credential_subject["ruleset"]["version"] = serde_json::json!("32");
+        assert!(
+            verify_compliance_receipt_credential(
+                &tampered,
+                Some(issuer.did()),
+                Some(&policy),
+                true
+            )
+            .is_err()
+        );
+
+        // 5. Invalid SHA-256 hex rejected.
+        let mut bad_hex = received_subject;
+        bad_hex.evidence_bundle_manifest_sha256 = "not-a-sha256".into();
+        assert!(
+            issue_compliance_receipt_credential(&bad_hex, &issuer, "2026-12-31T12:00:00Z", None)
+                .is_err()
+        );
     }
 }
