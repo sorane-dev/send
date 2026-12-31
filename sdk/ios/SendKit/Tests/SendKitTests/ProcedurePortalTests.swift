@@ -168,7 +168,7 @@ final class ProcedurePortalTests: XCTestCase {
         let org = try SendIdentity.generate()
         let relaysJson = #"[{"priority":1,"url":"https://send.sorane.dev/api/delivery/v1","provider":"cloudflare"}]"#
         let manifestJson = try buildAndSignManifest(
-            identityJson: org.exportJson(),
+            identityJson: org.identityJson,
             seq: 1,
             relaysJson: relaysJson,
             nowSec: now,
@@ -212,7 +212,7 @@ final class ProcedurePortalTests: XCTestCase {
         )
         let openedJson = try openProcedureResponseJson(
             coseBytes: sealed.coseBytes,
-            recipientIdentityJson: org.exportJson(),
+            recipientIdentityJson: org.identityJson,
             nowSec: now + 10
         )
         let openedData = try XCTUnwrap(openedJson.data(using: .utf8))

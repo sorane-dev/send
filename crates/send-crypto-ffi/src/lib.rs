@@ -2900,8 +2900,7 @@ mod tests {
             &serde_json::to_string(embedded_pin).unwrap(),
         )
         .unwrap();
-        let embedded_summary: serde_json::Value =
-            serde_json::from_str(&embedded_verified).unwrap();
+        let embedded_summary: serde_json::Value = serde_json::from_str(&embedded_verified).unwrap();
         assert_eq!(embedded_summary["procedure_id"], "ffi-sample-v1");
         assert_eq!(embedded_summary["field_count"], 6);
         assert!(verify_application_payload_pin_json(&form_json, r#"{"schema":"bad"}"#).is_err());

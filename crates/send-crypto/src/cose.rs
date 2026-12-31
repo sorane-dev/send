@@ -1721,7 +1721,8 @@ pub fn open_procedure_response_json(
     now_sec: u64,
 ) -> Result<(EnvelopeId, serde_json::Value), CoseError> {
     let opts = OpenEnvelopeOptions::new(now_sec);
-    let raw = open_delivery_envelope_raw(cose_bytes, recipient_keys, expected_recipient_did, &opts)?;
+    let raw =
+        open_delivery_envelope_raw(cose_bytes, recipient_keys, expected_recipient_did, &opts)?;
     if raw.content_type != "application/vnd.sorane.spot-v2+json" {
         return Err(CoseError::Malformed(format!(
             "expected application/vnd.sorane.spot-v2+json, got {}",

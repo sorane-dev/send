@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::cbor::{decode_deterministic_cbor, encode_deterministic_cbor, CborError};
+use crate::cbor::{CborError, decode_deterministic_cbor, encode_deterministic_cbor};
 
 pub const APPLICATION_PAYLOAD_SCHEMA: &str = "sorane.application.payload.v1";
 pub const MAX_INLINE_CBOR_BYTES: usize = 256 * 1024;
@@ -178,22 +178,22 @@ fn cddl_type_for_subfield(sf: &SubfieldDef) -> Result<String, ApplicationPayload
         "number" => Ok("int".into()),
         "boolean" => Ok("bool".into()),
         "select" => {
-            if let Some(opts) = &sf.options {
-                if !opts.is_empty() {
-                    let quoted: Result<Vec<String>, _> =
-                        opts.iter().map(|o| escape_cddl_string(o)).collect();
-                    return Ok(quoted?.join(" / "));
-                }
+            if let Some(opts) = &sf.options
+                && !opts.is_empty()
+            {
+                let quoted: Result<Vec<String>, _> =
+                    opts.iter().map(|o| escape_cddl_string(o)).collect();
+                return Ok(quoted?.join(" / "));
             }
             Ok("tstr".into())
         }
         "multiselect" => {
-            if let Some(opts) = &sf.options {
-                if !opts.is_empty() {
-                    let quoted: Result<Vec<String>, _> =
-                        opts.iter().map(|o| escape_cddl_string(o)).collect();
-                    return Ok(format!("[* ({})]", quoted?.join(" / ")));
-                }
+            if let Some(opts) = &sf.options
+                && !opts.is_empty()
+            {
+                let quoted: Result<Vec<String>, _> =
+                    opts.iter().map(|o| escape_cddl_string(o)).collect();
+                return Ok(format!("[* ({})]", quoted?.join(" / ")));
             }
             Ok("[* tstr]".into())
         }
@@ -216,22 +216,22 @@ fn cddl_type_for_field(field: &FieldDef) -> Result<String, ApplicationPayloadErr
         "number" => Ok("int".into()),
         "boolean" => Ok("bool".into()),
         "select" => {
-            if let Some(opts) = &field.options {
-                if !opts.is_empty() {
-                    let quoted: Result<Vec<String>, _> =
-                        opts.iter().map(|o| escape_cddl_string(o)).collect();
-                    return Ok(quoted?.join(" / "));
-                }
+            if let Some(opts) = &field.options
+                && !opts.is_empty()
+            {
+                let quoted: Result<Vec<String>, _> =
+                    opts.iter().map(|o| escape_cddl_string(o)).collect();
+                return Ok(quoted?.join(" / "));
             }
             Ok("tstr".into())
         }
         "multiselect" => {
-            if let Some(opts) = &field.options {
-                if !opts.is_empty() {
-                    let quoted: Result<Vec<String>, _> =
-                        opts.iter().map(|o| escape_cddl_string(o)).collect();
-                    return Ok(format!("[* ({})]", quoted?.join(" / ")));
-                }
+            if let Some(opts) = &field.options
+                && !opts.is_empty()
+            {
+                let quoted: Result<Vec<String>, _> =
+                    opts.iter().map(|o| escape_cddl_string(o)).collect();
+                return Ok(format!("[* ({})]", quoted?.join(" / ")));
             }
             Ok("[* tstr]".into())
         }
@@ -294,7 +294,8 @@ fn compile_spot_form_like(
     form: &SpotFormLike,
 ) -> Result<CompiledProcedureCddl, ApplicationPayloadError> {
     let (procedure_id, schema_version) = procedure_id_and_version(form);
-    let schema_uri = format!("https://send.sorane.dev/schemas/procedures/{procedure_id}/v{schema_version}");
+    let schema_uri =
+        format!("https://send.sorane.dev/schemas/procedures/{procedure_id}/v{schema_version}");
 
     let mut lines: Vec<String> = vec![
         format!("; Auto-generated deterministic CDDL schema for procedure: {procedure_id}"),
@@ -529,10 +530,7 @@ pub fn build_application_payload_pin_from_spot_form(
         ));
     }
     if let Some(did) = non_empty_str(&form.receiver_did) {
-        payload_entries.push((
-            Value::Text("organizer_did".into()),
-            Value::Text(did.into()),
-        ));
+        payload_entries.push((Value::Text("organizer_did".into()), Value::Text(did.into())));
     }
 
     let cbor_bytes = encode_deterministic_cbor(&Value::Map(payload_entries))?;
@@ -561,7 +559,10 @@ fn find_map_entry<'a>(entries: &'a [(Value, Value)], key: &str) -> Option<&'a Va
     })
 }
 
-fn expect_text<'a>(entries: &'a [(Value, Value)], key: &str) -> Result<&'a str, ApplicationPayloadError> {
+fn expect_text<'a>(
+    entries: &'a [(Value, Value)],
+    key: &str,
+) -> Result<&'a str, ApplicationPayloadError> {
     match find_map_entry(entries, key) {
         Some(Value::Text(s)) => Ok(s.as_str()),
         _ => Err(ApplicationPayloadError::Invalid(format!(
@@ -725,7 +726,11 @@ mod tests {
             "https://send.sorane.dev/schemas/procedures/interop-sample-v1/v1.0.0"
         );
         assert!(compiled.cddl.contains("birth_date: full-date,"));
-        assert!(compiled.cddl.contains("RestrictedFieldIds = \"my_number_secret\""));
+        assert!(
+            compiled
+                .cddl
+                .contains("RestrictedFieldIds = \"my_number_secret\"")
+        );
         assert!(compiled.cddl.contains("my_number_officer"));
 
         let (pin, cbor_bytes) = build_application_payload_pin_from_spot_form(
@@ -779,19 +784,23 @@ mod tests {
         // Tampering payload_sha256 or cbor_b64u fails closed.
         let mut tampered_pin = pin.clone();
         tampered_pin.payload_sha256 = "0".repeat(64);
-        assert!(verify_application_payload_pin(
-            SAMPLE_FORM_JSON,
-            &serde_json::to_string(&tampered_pin).unwrap()
-        )
-        .is_err());
+        assert!(
+            verify_application_payload_pin(
+                SAMPLE_FORM_JSON,
+                &serde_json::to_string(&tampered_pin).unwrap()
+            )
+            .is_err()
+        );
 
         let mut tampered_cddl_pin = pin;
         tampered_cddl_pin.cddl_sha256 = "f".repeat(64);
-        assert!(verify_application_payload_pin(
-            SAMPLE_FORM_JSON,
-            &serde_json::to_string(&tampered_cddl_pin).unwrap()
-        )
-        .is_err());
+        assert!(
+            verify_application_payload_pin(
+                SAMPLE_FORM_JSON,
+                &serde_json::to_string(&tampered_cddl_pin).unwrap()
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ import kotlinx.serialization.json.put
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import uniffi.send_crypto_ffi.assembleCoseSign1
+import uniffi.send_crypto_ffi.buildAndSignManifest
 import uniffi.send_crypto_ffi.openProcedureResponseJson
 import uniffi.send_crypto_ffi.prepareCoseSign1Tbs
 import uniffi.send_crypto_ffi.sealProcedureResponseWithForm
@@ -321,10 +322,12 @@ class ProcedurePortalTest {
     fun applicationPayloadPinRoundTripAndSealWithForm() {
         val now = 1_780_000_000L
         val org = SendIdentity.generate()
-        val manifestJson = org.buildManifestJson(
-            relays = listOf(RelayEndpoint("https://send.sorane.dev/api/delivery/v1", "cloudflare", 1)),
-            nowSec = now,
-            ttlSec = 3600,
+        val manifestJson = buildAndSignManifest(
+            org.exportJson(),
+            1UL,
+            """[{"priority":1,"url":"https://send.sorane.dev/api/delivery/v1","provider":"cloudflare"}]""",
+            now.toULong(),
+            3600UL,
         )
         val formJson = buildJsonObject {
             put("id", "spot-android-1")
