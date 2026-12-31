@@ -1,0 +1,35 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "name": "sorane-send",
+      "version": "0.1.0",
+      "description": "Profile E delegated AI agent MCP server with AuthZEN/HITL gates and PII isolation."
+    }
+  },
+  "components": [
+    {
+      "bom-ref": "send-ai-mcp-agent",
+      "type": "application",
+      "name": "sorane-send-mcp delegated agent gateway",
+      "evidence": {
+        "occurrences": [
+          { "location": "mcp/server.ts" },
+          { "location": "mcp/catalog.ts" },
+          { "location": "mcp/roster-tools.ts" }
+        ]
+      },
+      "properties": [
+        { "name": "sorane:ai:surface", "value": "mcp-agent-gateway" },
+        { "name": "sorane:ai:execution-mode", "value": "local-only" },
+        { "name": "sorane:ai:zdr-enforced", "value": "true" },
+        { "name": "sorane:ai:data-classification-ceiling", "value": "CONFIDENTIAL" },
+        { "name": "sorane:ai:human-approval-required", "value": "true" },
+        { "name": "sorane:ai:disclosure-required", "value": "true" }
+      ]
+    }
+  ]
+}

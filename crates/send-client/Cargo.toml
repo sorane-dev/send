@@ -22,3 +22,6 @@ sha2 = { workspace = true }
 [dev-dependencies]
 send-relay-bin = { version = "0.1.0", path = "../send-relay-bin" }
 axum = { workspace = true }
+
+[lints]
+workspace = true

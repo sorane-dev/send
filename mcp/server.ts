@@ -104,6 +104,10 @@ export interface SendMcpOptions {
   fetchImpl?: FetchLike;
   nowMs?: () => number;
   deliveryAuthzen?: DeliveryAuthzenConfig;
+  limits?: {
+    maxToolCalls?: number;
+    maxConsecutiveErrors?: number;
+  };
 }
 
 export interface SendMcpCallOptions {
@@ -115,6 +119,8 @@ export interface SendMcpCallOptions {
 
 export interface SendMcpHandler {
   handleMessage(req: JsonRpcRequest, callOptions?: SendMcpCallOptions): Promise<JsonRpcResponse | null>;
+  isKilled(): boolean;
+  kill(): void;
 }
 
 const MAX_INBOX_CACHE_ENTRIES = 500;
@@ -133,6 +139,11 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
   const getNowMs = options.nowMs ?? (() => Date.now());
   const deliveryAuthzen = deliveryAuthzenConfig(options.deliveryAuthzen);
   const getAllowedFileRoot = (): string => options.fileRoot ?? (process.env.SORANE_SEND_FILE_ROOT?.trim() || process.cwd());
+  const maxToolCalls = options.limits?.maxToolCalls ?? 500;
+  const maxConsecutiveErrors = options.limits?.maxConsecutiveErrors ?? 10;
+  let toolCallCount = 0;
+  let consecutiveErrors = 0;
+  let killed = false;
 
   const inboxCache = new Map<string, CachedInboxItem>();
   const setInboxCacheEntry = (envelopeId: string, item: CachedInboxItem): void => {
@@ -511,11 +522,37 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
         }
 
         if (req.method === 'tools/call') {
+          if (killed) {
+            return { jsonrpc: '2.0', id, error: { code: -32000, message: 'MCP session halted by anomaly/budget kill switch' } };
+          }
+          toolCallCount += 1;
+          if (toolCallCount > maxToolCalls) {
+            killed = true;
+            return { jsonrpc: '2.0', id, error: { code: -32000, message: `MCP tool call budget exceeded (${maxToolCalls})` } };
+          }
           const toolName = String(req.params?.name ?? '');
-          const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
+          const rawArgs = req.params?.arguments ?? {};
+          if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= maxConsecutiveErrors) killed = true;
+            return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Tool arguments must be an object' } };
+          }
+          const args = rawArgs as Record<string, unknown>;
           const toolDef = ALL_TOOLS.find((t) => t.name === toolName);
           if (!toolDef) {
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= maxConsecutiveErrors) killed = true;
             return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${toolName}` } };
+          }
+          if (toolDef.inputSchema?.additionalProperties === false) {
+            const props = (toolDef.inputSchema.properties ?? {}) as Record<string, unknown>;
+            for (const key of Object.keys(args)) {
+              if (!Object.hasOwn(props, key)) {
+                consecutiveErrors += 1;
+                if (consecutiveErrors >= maxConsecutiveErrors) killed = true;
+                return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown argument '${key}' for tool '${toolName}'` } };
+              }
+            }
           }
           const ctx = await loadContext(outerAllowedScopes);
 
@@ -957,6 +994,15 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
       }
       const next = executionQueue.then(async () => {
         const response = await handleMessageInner(req, callOptions?.allowedScopes, callOptions?.caller);
+        if (req.method === 'tools/call' && response) {
+          const isErr = Boolean(response.error) || Boolean((response.result as { isError?: boolean } | undefined)?.isError);
+          if (isErr) {
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= maxConsecutiveErrors) killed = true;
+          } else {
+            consecutiveErrors = 0;
+          }
+        }
         if (response?.result && (version === MCP_PROTOCOL_VERSION || req.method === 'server/discover')) {
           return { ...response, result: { ...response.result, resultType: 'complete' } };
         }
@@ -968,6 +1014,10 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
       });
       executionQueue = next.then(() => undefined, () => undefined);
       return next;
+    },
+    isKilled: () => killed,
+    kill: () => {
+      killed = true;
     },
   };
 }

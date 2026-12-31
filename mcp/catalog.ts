@@ -4,10 +4,18 @@
 import type { DelegationScope } from '../protocol/agent-delegation.js';
 import { ROSTER_MCP_TOOLS } from './roster-tools.js';
 
+export interface McpToolAnnotations {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpToolDef {
   name: string;
   description: string;
   requiredScope?: DelegationScope;
+  annotations?: McpToolAnnotations;
   inputSchema: Record<string, unknown>;
 }
 
@@ -294,6 +302,38 @@ export const ALL_TOOLS: McpToolDef[] = [
   },
   ...ROSTER_MCP_TOOLS,
 ];
+
+const DESTRUCTIVE_TOOLS = new Set([
+  'send_deliver_document',
+  'send_ack_envelope',
+  'send_upload_blob',
+  'roster_commit_draft',
+]);
+const READ_ONLY_TOOLS = new Set([
+  'send_whoami',
+  'send_audit_pqc_readiness',
+  'send_list_inbox',
+  'send_verify_evidence',
+  'send_export_audit_bundle',
+  'roster_summarize',
+  'roster_triage_entries',
+  'roster_reconcile_subject',
+  'roster_eapp_catalog',
+  'roster_check_lifecycle',
+]);
+
+for (const tool of ALL_TOOLS) {
+  if (!tool.annotations) {
+    const readOnly = READ_ONLY_TOOLS.has(tool.name);
+    const destructive = DESTRUCTIVE_TOOLS.has(tool.name);
+    tool.annotations = {
+      readOnlyHint: readOnly,
+      destructiveHint: destructive,
+      idempotentHint: readOnly,
+      openWorldHint: destructive,
+    };
+  }
+}
 
 export const MCP_RESOURCES = [
   {

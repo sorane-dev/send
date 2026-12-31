@@ -337,3 +337,273 @@ export async function verifyOidcIdToken(
     ...(accountType ? { accountType } : {}),
   };
 }
+
+/** Maximum lifetime accepted for short-lived admin access tokens (15 minutes, SEC-SYS-09). */
+export const MAX_ADMIN_ACCESS_TOKEN_TTL_SEC = 900;
+
+export interface AdminOidcConfig {
+  /** Expected OIDC issuer URL (e.g. `https://auth.mikaki.org`). */
+  issuer: string;
+  /** Optional alternate issuer strings accepted for this IdP. */
+  acceptedIssuers?: string[];
+  /** Expected `aud` claim for `/internal/admin/*`. */
+  audience: string;
+  /** Static JWKS (pinned keys / tests) or remote `jwksUri`. */
+  jwks?: OidcJwks;
+  jwksUri?: string;
+  /** Optional allowlist of authorized admin `sub` identifiers (`[]` fails closed). */
+  allowedSubjects?: string[];
+  /** Optional required OAuth scope token in space-delimited `scope` claim. */
+  requiredScope?: string;
+  /** Maximum permitted `exp - iat` token lifetime in seconds (defaults to 900). */
+  maxTokenTtlSec?: number;
+  /** Require RFC 9449 DPoP sender-constrained proof (`DPoP` header + `cnf.jkt`). Defaults to `true`. */
+  requireDpop?: boolean;
+  /** Require phishing-resistant MFA evidence (`amr` or `acr`). Defaults to `true`. */
+  requirePhishingResistantMfa?: boolean;
+}
+
+export interface VerifiedAdminPrincipal {
+  issuer: string;
+  subject: string;
+  /** Cryptographically verified audit actor (`${issuer}#${subject}`), never self-asserted. */
+  actor: string;
+  jkt?: string;
+}
+
+export function parseAdminOidcConfig(raw?: string): AdminOidcConfig | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('ADMIN_OIDC_CONFIG must be valid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('ADMIN_OIDC_CONFIG must be a JSON object');
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.issuer !== 'string' || !obj.issuer.trim()) {
+    throw new Error('ADMIN_OIDC_CONFIG requires issuer');
+  }
+  if (typeof obj.audience !== 'string' || !obj.audience.trim()) {
+    throw new Error('ADMIN_OIDC_CONFIG requires audience');
+  }
+  return obj as unknown as AdminOidcConfig;
+}
+
+export async function computeEcP256JwkThumbprint(jwk: JwkKeyEntry): Promise<string> {
+  if (jwk.kty !== 'EC' || jwk.crv !== 'P-256' || typeof jwk.x !== 'string' || typeof jwk.y !== 'string') {
+    throw new Error('DPoP JWK must be a public EC P-256 key');
+  }
+  const canonical = JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y });
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
+  return base64UrlEncodeBytes(new Uint8Array(digest));
+}
+
+function hasPhishingResistantMfaEvidence(claims: Record<string, unknown>): boolean {
+  if (Array.isArray(claims.amr)) {
+    const amr = claims.amr.map((v) => String(v).toLowerCase());
+    if (amr.some((m) => m === 'hwk' || m === 'fido' || m === 'webauthn')) {
+      return true;
+    }
+  }
+  if (typeof claims.acr === 'string' && /aal3|phishing[-_ ]?resistant|passkey/i.test(claims.acr)) {
+    return true;
+  }
+  return false;
+}
+
+async function resolveAdminJwks(
+  config: AdminOidcConfig,
+  nowSec: number,
+  fetchImpl?: FetchLike,
+): Promise<OidcJwks> {
+  if (config.jwks) return config.jwks;
+  if (!config.jwksUri) {
+    throw new Error('Missing JWKS or jwksUri for admin OIDC verification');
+  }
+  const nowMs = nowSec * 1000;
+  const cached = !fetchImpl ? oidcJwksCache.get(config.jwksUri) : undefined;
+  if (cached && cached.expiresAtMs > nowMs) return cached.jwks;
+  const fetcher = fetchImpl ?? fetch;
+  const res = await fetcher(config.jwksUri, {
+    headers: { accept: 'application/json' },
+    redirect: 'manual',
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) throw new Error(`Admin OIDC JWKS fetch failed: HTTP ${res.status}`);
+  const jwks = await readJsonObject(res as unknown as Request, 128 * 1024) as unknown as OidcJwks | null;
+  if (!jwks || !Array.isArray(jwks.keys)) throw new Error('Invalid admin OIDC JWKS payload');
+  if (!fetchImpl) {
+    oidcJwksCache.set(config.jwksUri, { jwks, expiresAtMs: nowMs + 3600 * 1000 });
+  }
+  return jwks;
+}
+
+export async function verifyDpopProof(
+  dpopJwt: string,
+  request: Request,
+  accessToken: string,
+  nowSec: number,
+  replayCache?: Set<string>,
+): Promise<{ jkt: string; jti: string }> {
+  const parts = dpopJwt.split('.');
+  if (parts.length !== 3) throw new Error('Malformed DPoP JWT');
+  const [headerPart, payloadPart, sigPart] = parts;
+  const header = decodeJwtPart<{ typ?: string; alg?: string; jwk?: JwkKeyEntry; crit?: unknown }>(headerPart);
+  if (header.typ !== 'dpop+jwt' || header.alg !== 'ES256' || header.crit !== undefined) {
+    throw new Error('Invalid DPoP header');
+  }
+  const jwk = header.jwk;
+  if (!jwk || typeof jwk !== 'object' || 'd' in jwk) {
+    throw new Error('DPoP header requires a public EC P-256 JWK');
+  }
+  const jkt = await computeEcP256JwkThumbprint(jwk);
+  await verifyJwtSignature(`${headerPart}.${payloadPart}`, sigPart, { alg: 'ES256' }, { keys: [jwk] });
+
+  const claims = decodeJwtPart<Record<string, unknown>>(payloadPart);
+  const url = new URL(request.url);
+  const expectedHtu = `${url.origin}${url.pathname}`;
+  if (claims.htm !== request.method.toUpperCase()) {
+    throw new Error('DPoP htm mismatch');
+  }
+  if (claims.htu !== expectedHtu) {
+    throw new Error('DPoP htu mismatch');
+  }
+  if (typeof claims.iat !== 'number' || !Number.isSafeInteger(claims.iat) || Math.abs(nowSec - claims.iat) > 60) {
+    throw new Error('DPoP iat out of window');
+  }
+  if (typeof claims.jti !== 'string' || claims.jti.length < 8 || claims.jti.length > 256) {
+    throw new Error('DPoP jti invalid');
+  }
+  const athDigest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(accessToken));
+  const expectedAth = base64UrlEncodeBytes(new Uint8Array(athDigest));
+  if (claims.ath !== expectedAth) {
+    throw new Error('DPoP ath mismatch');
+  }
+  if (replayCache) {
+    if (replayCache.has(claims.jti)) {
+      throw new Error('DPoP proof replayed');
+    }
+    if (replayCache.size > 10_000) replayCache.clear();
+    replayCache.add(claims.jti);
+  }
+  return { jkt, jti: claims.jti };
+}
+
+export async function verifyAdminOidcRequest(
+  request: Request,
+  config: AdminOidcConfig,
+  options: { nowSec?: number; fetchImpl?: FetchLike; replayCache?: Set<string> } = {},
+): Promise<
+  | { ok: true; principal: VerifiedAdminPrincipal }
+  | { ok: false; status: 401 | 403; error: string }
+> {
+  const requireDpop = config.requireDpop !== false;
+  const requireMfa = config.requirePhishingResistantMfa !== false;
+  const maxTtl = Math.min(config.maxTokenTtlSec ?? MAX_ADMIN_ACCESS_TOKEN_TTL_SEC, MAX_ADMIN_ACCESS_TOKEN_TTL_SEC);
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+
+  const authHeader = request.headers.get('authorization') ?? '';
+  const match = requireDpop
+    ? authHeader.match(/^DPoP\s+(\S+)$/i)
+    : authHeader.match(/^Bearer\s+(\S+)$/i);
+  if (!match) {
+    return { ok: false, status: 401, error: 'unauthorized' };
+  }
+  const accessToken = match[1];
+  const parts = accessToken.split('.');
+  if (parts.length !== 3) {
+    return { ok: false, status: 401, error: 'invalid_token' };
+  }
+
+  let header: { alg?: string; kid?: string; crit?: unknown; b64?: unknown };
+  let claims: Record<string, unknown>;
+  try {
+    header = decodeJwtPart(parts[0]);
+    claims = decodeJwtPart(parts[1]);
+  } catch {
+    return { ok: false, status: 401, error: 'invalid_token' };
+  }
+  if ((header.alg !== 'ES256' && header.alg !== 'RS256') || header.crit !== undefined || 'b64' in header) {
+    return { ok: false, status: 401, error: 'invalid_token' };
+  }
+
+  const acceptedIssuers = config.acceptedIssuers ?? [config.issuer];
+  const iss = typeof claims.iss === 'string' ? claims.iss : '';
+  if (!acceptedIssuers.includes(iss)) {
+    return { ok: false, status: 401, error: 'invalid_issuer' };
+  }
+  const aud = claims.aud;
+  const audMatches = Array.isArray(aud)
+    ? aud.length === 1 && aud[0] === config.audience
+    : aud === config.audience;
+  if (!audMatches) {
+    return { ok: false, status: 401, error: 'invalid_audience' };
+  }
+  const sub = typeof claims.sub === 'string' ? claims.sub.trim() : '';
+  if (!sub) {
+    return { ok: false, status: 401, error: 'invalid_subject' };
+  }
+  const exp = claims.exp;
+  const iat = claims.iat;
+  if (
+    typeof exp !== 'number' || !Number.isSafeInteger(exp) || exp <= nowSec
+    || typeof iat !== 'number' || !Number.isSafeInteger(iat) || iat > nowSec + 60
+  ) {
+    return { ok: false, status: 401, error: 'token_expired' };
+  }
+  if (exp - iat <= 0 || exp - iat > maxTtl) {
+    return { ok: false, status: 401, error: 'token_ttl_exceeded' };
+  }
+
+  try {
+    const jwks = await resolveAdminJwks(config, nowSec, options.fetchImpl);
+    await verifyJwtSignature(`${parts[0]}.${parts[1]}`, parts[2], header, jwks);
+  } catch {
+    return { ok: false, status: 401, error: 'invalid_signature' };
+  }
+
+  let boundJkt: string | undefined;
+  if (requireDpop) {
+    const dpopHeader = request.headers.get('dpop')?.trim() ?? '';
+    const cnf = claims.cnf && typeof claims.cnf === 'object' ? (claims.cnf as Record<string, unknown>) : undefined;
+    const expectedJkt = typeof cnf?.jkt === 'string' ? cnf.jkt : '';
+    if (!dpopHeader || !expectedJkt) {
+      return { ok: false, status: 401, error: 'invalid_dpop_proof' };
+    }
+    try {
+      const proof = await verifyDpopProof(dpopHeader, request, accessToken, nowSec, options.replayCache);
+      if (proof.jkt !== expectedJkt) {
+        return { ok: false, status: 401, error: 'invalid_dpop_proof' };
+      }
+      boundJkt = proof.jkt;
+    } catch {
+      return { ok: false, status: 401, error: 'invalid_dpop_proof' };
+    }
+  }
+
+  if (requireMfa && !hasPhishingResistantMfaEvidence(claims)) {
+    return { ok: false, status: 403, error: 'phishing_resistant_mfa_required' };
+  }
+  if (config.requiredScope) {
+    const scopes = typeof claims.scope === 'string' ? claims.scope.split(/\s+/).filter(Boolean) : [];
+    if (!scopes.includes(config.requiredScope)) {
+      return { ok: false, status: 403, error: 'insufficient_scope' };
+    }
+  }
+  if (config.allowedSubjects !== undefined && !config.allowedSubjects.includes(sub)) {
+    return { ok: false, status: 403, error: 'admin_subject_not_allowed' };
+  }
+
+  return {
+    ok: true,
+    principal: {
+      issuer: iss,
+      subject: sub,
+      actor: `${iss}#${sub}`,
+      ...(boundJkt ? { jkt: boundJkt } : {}),
+    },
+  };
+}

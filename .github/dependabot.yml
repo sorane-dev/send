@@ -3,6 +3,8 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    cooldown:
+      default-days: 7
     schedule:
       interval: weekly
     cooldown:
@@ -12,6 +14,8 @@ updates:
 
   - package-ecosystem: npm
     directory: /
+    cooldown:
+      default-days: 7
     schedule:
       interval: weekly
     cooldown:
@@ -21,6 +25,8 @@ updates:
 
   - package-ecosystem: cargo
     directory: /
+    cooldown:
+      default-days: 7
     schedule:
       interval: weekly
     cooldown:
@@ -30,6 +36,8 @@ updates:
 
   - package-ecosystem: docker
     directory: /deploy/container
+    cooldown:
+      default-days: 7
     schedule:
       interval: weekly
     cooldown:
@@ -39,6 +47,8 @@ updates:
 
   - package-ecosystem: docker
     directory: /deploy/rust
+    cooldown:
+      default-days: 7
     schedule:
       interval: weekly
     cooldown:
@@ -48,6 +58,8 @@ updates:
 
   - package-ecosystem: gomod
     directory: /interop/go
+    cooldown:
+      default-days: 7
     schedule:
       interval: weekly
     cooldown:
@@ -57,6 +69,8 @@ updates:
 
   - package-ecosystem: gradle
     directory: /sdk/android
+    cooldown:
+      default-days: 7
     schedule:
       interval: weekly
     cooldown:
@@ -66,10 +80,11 @@ updates:
 
   - package-ecosystem: swift
     directory: /sdk/ios/SendKit
+    cooldown:
+      default-days: 7
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
     commit-message:
       prefix: "chore(ios)"
-

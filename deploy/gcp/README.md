@@ -54,3 +54,7 @@ curl -fsS "https://<your-service>.a.run.app/api/delivery/v1/receipt-issuer"
 - **`--min-instances=0` を維持する**: 常時起動（`1` 以上）にすると無料枠を超えます。
 - **Serverless VPC Access Connector を作らない**: Firestore REST / GCS HTTPS 直接通信のため不要です。
 - **Budget Alert を設定する**: Google Cloud Console の「お支払い → 予算とアラート」で月 $1 / $5 の通知を設定しておくと安心です。
+
+## ISMAP / 国内固定 / Confidential Space 本番プロファイル
+
+公的調達・ISMAP・ハードウェア TEE（`SORANE-SEC-GL` `SEC-SYS-07` / `SEC-SYS-12`）要件の下で `send-relay-bin`（`tee_gcp.rs`）を配備する場合は、[`deploy-confidential-space.sh`](deploy-confidential-space.sh) および運用ガイド [`docs/operations/gcp-ismap-confidential-space-ja.md`](../../docs/operations/gcp-ismap-confidential-space-ja.md) を参照してください。
