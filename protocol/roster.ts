@@ -50,6 +50,9 @@ export const SAFE_ROSTER_FILE_MIMES = [
   'text/plain',
   'text/csv',
   'application/json',
+  'application/xml',
+  'text/xml',
+  'application/cbor',
 ] as const;
 const SAFE_ROSTER_FILE_MIME_SET = new Set<string>(SAFE_ROSTER_FILE_MIMES);
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
@@ -866,6 +869,15 @@ function validateSingleRosterFileValue(field: RosterField, raw: unknown): Roster
   });
   if (safety.risk === 'high') {
     throw new Error(`High-risk file rejected for ${field.id}: ${safety.reasons.join(', ')}`);
+  }
+  if (mime === 'application/xml' || mime === 'text/xml') {
+    const xmlText = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xmlText)) {
+      throw new Error(`XML attachment for ${field.id} containing DOCTYPE or ENTITY declarations is forbidden (XXE protection)`);
+    }
+    if (!xmlText.trimStart().startsWith('<')) {
+      throw new Error(`XML attachment for ${field.id} must start with an XML declaration or element`);
+    }
   }
   return {
     name: safety.sanitizedFilename,

@@ -473,7 +473,9 @@ function cddlTypeForProcedureField(field: {
   options?: string[];
   min_items?: number;
   max_items?: number;
+  max_files?: number;
   max_length?: number;
+  subfields?: Array<{ id: string; type: string; required?: boolean; options?: string[]; max_length?: number }>;
   item_fields?: Array<{ id: string; type: string; required?: boolean; options?: string[]; max_length?: number }>;
   accept_credentials?: unknown[];
 }): string {
@@ -502,13 +504,14 @@ function cddlTypeForProcedureField(field: {
     }
     case 'file': {
       const min = field.min_items ?? 0;
-      const max = field.max_items ?? 10;
+      const max = field.max_files ?? field.max_items ?? 10;
       return max <= 1 ? 'ApplicationAttachment' : `[${min}*${max} ApplicationAttachment]`;
     }
     case 'repeatable_group': {
       const min = field.min_items ?? 0;
       const max = field.max_items ?? 20;
-      const subLines = (field.item_fields ?? []).map((sf) => {
+      const subs = field.subfields ?? field.item_fields ?? [];
+      const subLines = subs.map((sf) => {
         const opt = sf.required ? '' : '? ';
         return `${opt}${sf.id}: ${cddlTypeForProcedureField(sf)}`;
       });
@@ -527,22 +530,35 @@ export interface CompiledProcedureCddl {
   cddlSha256Hex: string;
 }
 
-/**
- * Deterministically compiles a `.procedure.md` (`CompiledProcedureTemplate`) into
- * a standards-compliant RFC 8610 CDDL schema and computes its canonical SHA-256 digest.
- */
-export async function compileProcedureToCddl(
-  compiled: CompiledProcedureArtifacts,
-): Promise<CompiledProcedureCddl> {
-  const tpl = compiled.template;
-  const schemaUri = `https://send.sorane.dev/schemas/procedures/${tpl.id}/v${tpl.version}`;
-  const schemaVersion = String(tpl.version || '1');
+type CddlFieldLike = {
+  id: string;
+  type: string;
+  required?: boolean;
+  sensitivity?: string;
+  allowed_roles?: string[];
+  options?: string[];
+  min_items?: number;
+  max_items?: number;
+  max_files?: number;
+  max_length?: number;
+  subfields?: Array<{ id: string; type: string; required?: boolean; options?: string[]; max_length?: number }>;
+  item_fields?: Array<{ id: string; type: string; required?: boolean; options?: string[]; max_length?: number }>;
+  accept_credentials?: unknown[];
+};
 
-  const publicFields = tpl.intake_fields.filter((f) => f.sensitivity !== 'restricted');
-  const restrictedFields = tpl.intake_fields.filter((f) => f.sensitivity === 'restricted');
+async function compileFieldsToCddl(
+  procedureId: string,
+  version: string,
+  fields: ReadonlyArray<CddlFieldLike>,
+): Promise<CompiledProcedureCddl> {
+  const schemaVersion = String(version || '1');
+  const schemaUri = `https://send.sorane.dev/schemas/procedures/${procedureId}/v${schemaVersion}`;
+
+  const publicFields = fields.filter((f) => f.sensitivity !== 'restricted');
+  const restrictedFields = fields.filter((f) => f.sensitivity === 'restricted');
 
   const lines: string[] = [
-    `; Auto-generated deterministic CDDL schema for procedure: ${tpl.id}`,
+    `; Auto-generated deterministic CDDL schema for procedure: ${procedureId}`,
     `; Schema URI: ${schemaUri}`,
     '',
     'ProcedureFields = {',
@@ -575,6 +591,36 @@ export async function compileProcedureToCddl(
     cddlSha256,
     cddlSha256Hex: bytesToHex(cddlSha256),
   };
+}
+
+/**
+ * Deterministically compiles a `.procedure.md` (`CompiledProcedureTemplate`) into
+ * a standards-compliant RFC 8610 CDDL schema and computes its canonical SHA-256 digest.
+ */
+export async function compileProcedureToCddl(
+  compiled: CompiledProcedureArtifacts,
+): Promise<CompiledProcedureCddl> {
+  return compileFieldsToCddl(
+    compiled.template.id,
+    compiled.template.version,
+    compiled.template.intake_fields,
+  );
+}
+
+/**
+ * Deterministically compiles a `SpotFormV2` descriptor into the exact same RFC 8610 CDDL schema
+ * and SHA-256 digest as `compileProcedureToCddl` when backed by a `.procedure.md` template.
+ */
+export async function compileSpotFormToCddl(form: {
+  id?: string;
+  rosterId?: string;
+  title?: string;
+  fields: ReadonlyArray<CddlFieldLike>;
+  procedure?: { id?: string; version?: string };
+}): Promise<CompiledProcedureCddl> {
+  const procedureId = form.procedure?.id || form.rosterId || form.id || 'spot-form';
+  const version = form.procedure?.version || '1.0.0';
+  return compileFieldsToCddl(procedureId, version, form.fields);
 }
 
 // ============================================================================
@@ -1056,6 +1102,16 @@ export async function verifyApplicationPayloadCbor(
 // 4. Bridge from `.procedure.md` / `SpotFormV2` Values -> ApplicationPayloadV1
 // ============================================================================
 
+function extractXmlMetaFromText(xmlText: string): { namespace: string; rootElement: string } {
+  const withoutDecl = xmlText.replace(/^\uFEFF?\s*(?:<\?[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*/, '');
+  const tagMatch = withoutDecl.match(/^<([A-Za-z_][A-Za-z0-9_.:-]*)\b([^>]*)>/);
+  const rootElement = tagMatch?.[1] || 'Document';
+  const attrs = tagMatch?.[2] || '';
+  const nsMatch = attrs.match(/\bxmlns(?::[A-Za-z_][A-Za-z0-9_.-]*)?=["']([^"']+)["']/);
+  const namespace = nsMatch?.[1] || 'urn:sorane:xml:untyped';
+  return { namespace, rootElement };
+}
+
 async function convertRosterFileToAttachment(
   slotId: string,
   file: RosterAnyFileValue,
@@ -1095,14 +1151,133 @@ async function convertRosterFileToAttachment(
   }
   if (isRosterFileValue(file)) {
     const raw = base64UrlDecode(file.data_b64u);
+    const mime = file.mime_type.trim().toLowerCase();
+    if (mime === 'application/xml' || mime === 'text/xml') {
+      const xmlText = assertSafeXmlBytes(raw);
+      const { namespace, rootElement } = extractXmlMetaFromText(xmlText);
+      return createXmlDocumentAttachment({
+        slotId,
+        filename: file.name,
+        mediaType: mime,
+        namespace,
+        rootElement,
+        xml: raw,
+      });
+    }
+    if (mime === 'application/cbor') {
+      // Fail-closed: verify uploaded CBOR bytes obey RFC 8949 Section 4.2 deterministic encoding
+      decodeDeterministicCbor(raw);
+    }
     return createBinaryFileAttachment({
       slotId,
       filename: file.name,
-      mime: file.mime_type,
+      mime,
       bytes: raw,
     });
   }
   throw new Error(`Unsupported roster file attachment on slot ${slotId}`);
+}
+
+const MY_NUMBER_KEY_RE = /^(?:individual_number|my_number|personal_number)$/i;
+
+/**
+ * Converts a `SpotFormV2` (or roster field descriptor) + submitted `general` field values
+ * into a canonical dCBOR `ApplicationPayloadV1` with auto-compiled CDDL digest pinning.
+ */
+export async function applicationPayloadFromSpotFormV2(
+  form: {
+    id?: string;
+    rosterId?: string;
+    title?: string;
+    fields: ReadonlyArray<CddlFieldLike>;
+    procedure?: { id?: string; version?: string };
+  },
+  values: Record<string, RosterFieldValue>,
+  options: {
+    submittedAt?: number;
+    submissionId?: string;
+    organizerDid?: string;
+    applicantRef?: string;
+    restrictedBlocks?: Record<string, RestrictedCipherBlock>;
+    extraAttachments?: ApplicationAttachment[];
+  } = {},
+): Promise<{
+  payload: ApplicationPayloadV1;
+  compiledCddl: CompiledProcedureCddl;
+  cborBytes: Uint8Array;
+  payloadSha256Hex: string;
+}> {
+  const compiledCddl = await compileSpotFormToCddl(form);
+  const procedureId = form.procedure?.id || form.rosterId || form.id || 'spot-form';
+  const fields: Record<string, DcborValue> = {};
+  const attachments: ApplicationAttachment[] = [...(options.extraAttachments ?? [])];
+  const fieldById = new Map(form.fields.map((f) => [f.id, f]));
+
+  for (const [key, raw] of Object.entries(values)) {
+    if (raw === undefined) continue;
+    if (MY_NUMBER_KEY_RE.test(key)) continue; // never store plaintext My Number in dCBOR fields
+    const def = fieldById.get(key);
+    if (def?.sensitivity === 'restricted') continue;
+
+    if (isRosterFileListValue(raw)) {
+      for (const item of raw) {
+        attachments.push(await convertRosterFileToAttachment(key, item));
+      }
+      continue;
+    }
+    if (isRosterFileValue(raw) || isRosterBlobFileValue(raw) || isRosterCredentialAttachmentValue(raw)) {
+      attachments.push(await convertRosterFileToAttachment(key, raw));
+      continue;
+    }
+    if (def?.type === 'date' && typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      fields[key] = cborFullDate(raw);
+    } else if (def?.type === 'number' && typeof raw === 'string' && /^-?\d+$/.test(raw.trim())) {
+      fields[key] = Number(raw.trim());
+    } else if (def?.type === 'repeatable_group' && Array.isArray(raw)) {
+      const subDefs = new Map((def.subfields ?? def.item_fields ?? []).map((sf) => [sf.id, sf]));
+      fields[key] = raw.map((item) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return item as unknown as DcborValue;
+        const row: Record<string, DcborValue> = {};
+        for (const [sk, sv] of Object.entries(item as Record<string, unknown>)) {
+          if (sv === undefined || MY_NUMBER_KEY_RE.test(sk)) continue;
+          const sDef = subDefs.get(sk);
+          if (sDef?.type === 'date' && typeof sv === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(sv)) {
+            row[sk] = cborFullDate(sv);
+          } else {
+            row[sk] = sv as unknown as DcborValue;
+          }
+        }
+        return row;
+      });
+    } else {
+      fields[key] = raw as unknown as DcborValue;
+    }
+  }
+
+  const payload: ApplicationPayloadV1 = {
+    schema: APPLICATION_PAYLOAD_SCHEMA,
+    schema_uri: compiledCddl.schemaUri,
+    schema_version: compiledCddl.schemaVersion,
+    cddl_sha256: compiledCddl.cddlSha256,
+    procedure_id: procedureId,
+    ...(options.submissionId ? { submission_id: options.submissionId } : {}),
+    submitted_at: options.submittedAt ?? Math.floor(Date.now() / 1000),
+    ...(options.organizerDid ? { organizer_did: options.organizerDid } : {}),
+    ...(options.applicantRef ? { applicant_ref: options.applicantRef } : {}),
+    fields,
+    ...(attachments.length > 0 ? { attachments } : {}),
+    ...(options.restrictedBlocks && Object.keys(options.restrictedBlocks).length > 0
+      ? { restricted_blocks: options.restrictedBlocks }
+      : {}),
+  };
+
+  const cborBytes = await encodeApplicationPayloadCbor(payload);
+  return {
+    payload,
+    compiledCddl,
+    cborBytes,
+    payloadSha256Hex: await sha256Hex(cborBytes),
+  };
 }
 
 /**
@@ -1121,53 +1296,135 @@ export async function applicationPayloadFromSpotValues(
     extraAttachments?: ApplicationAttachment[];
   } = {},
 ): Promise<{ payload: ApplicationPayloadV1; compiledCddl: CompiledProcedureCddl; cborBytes: Uint8Array }> {
-  const compiledCddl = await compileProcedureToCddl(compiled);
-  const fields: Record<string, DcborValue> = {};
-  const attachments: ApplicationAttachment[] = [...(options.extraAttachments ?? [])];
+  const { payload, compiledCddl, cborBytes } = await applicationPayloadFromSpotFormV2(
+    {
+      id: compiled.template.id,
+      title: compiled.template.title,
+      fields: compiled.template.intake_fields,
+      procedure: { id: compiled.template.id, version: compiled.template.version },
+    },
+    values,
+    options,
+  );
+  return { payload, compiledCddl, cborBytes };
+}
 
-  const fieldById = new Map(compiled.template.intake_fields.map((f) => [f.id, f]));
+function escapeXml(value: string): string {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
 
-  for (const [key, raw] of Object.entries(values)) {
-    if (raw === undefined) continue;
-    const def = fieldById.get(key);
-    if (def?.sensitivity === 'restricted') continue; // must reside in restricted_blocks
+function serializeDcborValueToXml(value: DcborValue, tagName: string, indent: string, keyAttr?: string): string {
+  const keyPart = keyAttr !== undefined ? ` key="${escapeXml(keyAttr)}"` : '';
+  if (value === null) {
+    return `${indent}<${tagName}${keyPart} type="null"/>`;
+  }
+  if (typeof value === 'boolean') {
+    return `${indent}<${tagName}${keyPart} type="bool">${value ? 'true' : 'false'}</${tagName}>`;
+  }
+  if (typeof value === 'number' || typeof value === 'bigint') {
+    return `${indent}<${tagName}${keyPart} type="int">${String(value)}</${tagName}>`;
+  }
+  if (typeof value === 'string') {
+    return `${indent}<${tagName}${keyPart} type="tstr">${escapeXml(value)}</${tagName}>`;
+  }
+  if (value instanceof Uint8Array) {
+    return `${indent}<${tagName}${keyPart} type="bstr" encoding="hex">${bytesToHex(value)}</${tagName}>`;
+  }
+  if (value instanceof CborTag) {
+    if (value.tag === CBOR_TAG_FULL_DATE && typeof value.value === 'string') {
+      return `${indent}<${tagName}${keyPart} type="full-date">${escapeXml(value.value)}</${tagName}>`;
+    }
+    return `${indent}<${tagName}${keyPart} type="tag" tag="${value.tag}">${escapeXml(String(value.value))}</${tagName}>`;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return `${indent}<${tagName}${keyPart} type="array"/>`;
+    const children = value.map((item) => serializeDcborValueToXml(item, 'Item', `${indent}  `));
+    return `${indent}<${tagName}${keyPart} type="array">\n${children.join('\n')}\n${indent}</${tagName}>`;
+  }
+  if (value instanceof Map) {
+    const entries = Array.from(value.entries())
+      .map(([k, v]) => [String(k), v] as const)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    if (entries.length === 0) return `${indent}<${tagName}${keyPart} type="map"/>`;
+    const children = entries.map(([k, v]) => serializeDcborValueToXml(v, 'Entry', `${indent}  `, k));
+    return `${indent}<${tagName}${keyPart} type="map">\n${children.join('\n')}\n${indent}</${tagName}>`;
+  }
+  const entries = Object.entries(value)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (entries.length === 0) return `${indent}<${tagName}${keyPart} type="map"/>`;
+  const children = entries.map(([k, v]) => serializeDcborValueToXml(v as DcborValue, 'Entry', `${indent}  `, k));
+  return `${indent}<${tagName}${keyPart} type="map">\n${children.join('\n')}\n${indent}</${tagName}>`;
+}
 
-    if (isRosterFileListValue(raw)) {
-      for (const item of raw) {
-        attachments.push(await convertRosterFileToAttachment(key, item));
-      }
-      continue;
-    }
-    if (isRosterFileValue(raw) || isRosterBlobFileValue(raw) || isRosterCredentialAttachmentValue(raw)) {
-      attachments.push(await convertRosterFileToAttachment(key, raw));
-      continue;
-    }
-    if (def?.type === 'date' && typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-      fields[key] = cborFullDate(raw);
-    } else if (def?.type === 'number' && typeof raw === 'string' && /^-?\d+$/.test(raw.trim())) {
-      fields[key] = Number(raw.trim());
-    } else {
-      fields[key] = raw as unknown as DcborValue;
-    }
+/**
+ * Deterministically exports an `ApplicationPayloadV1` into clean, strictly escaped UTF-8 XML
+ * for compatibility with legacy Japanese municipal / e-Gov XML intake systems.
+ * Preserves IVS/MJ kanji verbatim and emits zero DTD/ENTITY constructs.
+ */
+export function exportApplicationPayloadToXml(payload: ApplicationPayloadV1): string {
+  const attrs = [
+    'xmlns="urn:sorane:application:payload:v1"',
+    `schema="${escapeXml(payload.schema)}"`,
+    `schema_uri="${escapeXml(payload.schema_uri)}"`,
+    `schema_version="${escapeXml(payload.schema_version)}"`,
+    `cddl_sha256="${bytesToHex(payload.cddl_sha256)}"`,
+    `procedure_id="${escapeXml(payload.procedure_id)}"`,
+    `submitted_at="${payload.submitted_at}"`,
+  ];
+  if (payload.submission_id) attrs.push(`submission_id="${escapeXml(payload.submission_id)}"`);
+  if (payload.organizer_did) attrs.push(`organizer_did="${escapeXml(payload.organizer_did)}"`);
+
+  const sections: string[] = [];
+  const fieldEntries = Object.entries(payload.fields)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (fieldEntries.length === 0) {
+    sections.push('  <Fields/>');
+  } else {
+    const fieldXml = fieldEntries.map(([k, v]) => serializeDcborValueToXml(v, 'Field', '    ', k));
+    sections.push(`  <Fields>\n${fieldXml.join('\n')}\n  </Fields>`);
   }
 
-  const payload: ApplicationPayloadV1 = {
-    schema: APPLICATION_PAYLOAD_SCHEMA,
-    schema_uri: compiledCddl.schemaUri,
-    schema_version: compiledCddl.schemaVersion,
-    cddl_sha256: compiledCddl.cddlSha256,
-    procedure_id: compiled.template.id,
-    ...(options.submissionId ? { submission_id: options.submissionId } : {}),
-    submitted_at: options.submittedAt ?? Math.floor(Date.now() / 1000),
-    ...(options.organizerDid ? { organizer_did: options.organizerDid } : {}),
-    ...(options.applicantRef ? { applicant_ref: options.applicantRef } : {}),
-    fields,
-    ...(attachments.length > 0 ? { attachments } : {}),
-    ...(options.restrictedBlocks && Object.keys(options.restrictedBlocks).length > 0
-      ? { restricted_blocks: options.restrictedBlocks }
-      : {}),
-  };
+  if (payload.attachments?.length) {
+    const attXml = payload.attachments.map((att) => {
+      const a = [
+        `slot_id="${escapeXml(att.slot_id)}"`,
+        `kind="${escapeXml(att.kind)}"`,
+      ];
+      if (att.kind === 'blob_ref') {
+        a.push(`blob_id="${escapeXml(att.blob_id)}"`);
+        a.push(`filename="${escapeXml(att.filename)}"`);
+        a.push(`mime="${escapeXml(att.mime)}"`);
+        a.push(`sha256="${bytesToHex(att.plaintext_sha256)}"`);
+      } else if (att.kind === 'xml_document') {
+        a.push(`filename="${escapeXml(att.filename)}"`);
+        a.push(`media_type="${escapeXml(att.media_type)}"`);
+        a.push(`namespace="${escapeXml(att.namespace)}"`);
+        a.push(`root_element="${escapeXml(att.root_element)}"`);
+        a.push(`sha256="${bytesToHex(att.sha256)}"`);
+      } else if (att.kind === 'binary_file') {
+        a.push(`filename="${escapeXml(att.filename)}"`);
+        a.push(`mime="${escapeXml(att.mime)}"`);
+        a.push(`sha256="${bytesToHex(att.sha256)}"`);
+      } else if (att.kind === 'structured_cbor') {
+        a.push(`schema_uri="${escapeXml(att.schema_uri)}"`);
+        a.push(`cddl_sha256="${bytesToHex(att.cddl_sha256)}"`);
+        a.push(`sha256="${bytesToHex(att.sha256)}"`);
+      } else if (att.kind === 'credential_presentation') {
+        a.push(`format="${escapeXml(att.format)}"`);
+        if (att.vct) a.push(`vct="${escapeXml(att.vct)}"`);
+        a.push(`sha256="${bytesToHex(att.sha256)}"`);
+      }
+      return `    <Attachment ${a.join(' ')}/>`;
+    });
+    sections.push(`  <Attachments>\n${attXml.join('\n')}\n  </Attachments>`);
+  }
 
-  const cborBytes = await encodeApplicationPayloadCbor(payload);
-  return { payload, compiledCddl, cborBytes };
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<SoraneApplicationPayload ${attrs.join(' ')}>\n${sections.join('\n')}\n</SoraneApplicationPayload>\n`;
 }

@@ -1557,6 +1557,19 @@ dialog.modal::backdrop { background: rgba(20, 38, 74, 0.5); }
   border-color: #86efac;
   background: var(--ok-bg);
 }
+.detail-cddl-box {
+  margin-top: 0.75rem;
+  padding: 0.8rem 0.95rem;
+  border-radius: 0.6rem;
+  border: 1px solid var(--border);
+  background: var(--surface, #f8fafc);
+  display: grid;
+  gap: 0.5rem;
+}
+.detail-cddl-pin {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all;
+}
 
 @media print {
   body.printing-portal-qr #app-shell,
