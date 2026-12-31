@@ -1,0 +1,52 @@
+name: Production smoke (send.sorane.dev)
+
+on:
+  workflow_run:
+    workflows: ["Relay checks"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    # Daily live Strict-CSP, relay health, DID receipt issuer, and schema contract check (03:17 UTC)
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      host:
+        description: "Target relay hostname to verify"
+        required: false
+        default: "send.sorane.dev"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: send-production-smoke-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: Verify live send.sorane.dev routes, Strict-CSP & relay contracts
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+
+      - name: Run synthetic post-deploy E2E smoke checks
+        env:
+          TARGET_HOST: ${{ inputs.host || 'send.sorane.dev' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            # Allow Cloudflare Workers Builds propagation on main before probing live edge.
+            sleep 30
+          fi
+          node scripts/post-deploy-smoke.mjs --host "$TARGET_HOST" --max-attempts 6 --retry-delay-ms 5000
