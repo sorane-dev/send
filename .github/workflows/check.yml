@@ -202,4 +202,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  security-triad:
+    uses: sorane-dev/sorane/.github/workflows/reusable-security-triad.yml@e22c6a30dc8d033019f79d2e0da8242a26c468f4
+
+
 
