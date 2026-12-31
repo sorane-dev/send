@@ -9,7 +9,9 @@ import kotlinx.serialization.json.put
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import uniffi.send_crypto_ffi.assembleCoseSign1
+import uniffi.send_crypto_ffi.openProcedureResponseJson
 import uniffi.send_crypto_ffi.prepareCoseSign1Tbs
+import uniffi.send_crypto_ffi.sealProcedureResponseWithForm
 import java.security.KeyFactory
 import java.security.MessageDigest
 import java.security.Signature
@@ -313,5 +315,74 @@ class ProcedurePortalTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun applicationPayloadPinRoundTripAndSealWithForm() {
+        val now = 1_780_000_000L
+        val org = SendIdentity.generate()
+        val manifestJson = org.buildManifestJson(
+            relays = listOf(RelayEndpoint("https://send.sorane.dev/api/delivery/v1", "cloudflare", 1)),
+            nowSec = now,
+            ttlSec = 3600,
+        )
+        val formJson = buildJsonObject {
+            put("id", "spot-android-1")
+            put("rosterId", "roster_android_01")
+            put("receiverDid", org.did)
+            put("procedure", buildJsonObject {
+                put("id", "android-sample-v1")
+                put("version", "1.0.0")
+            })
+            put("fields", JsonArray(listOf(
+                buildJsonObject { put("id", "full_name"); put("type", "text"); put("required", true); put("sensitivity", "general") },
+                buildJsonObject { put("id", "birth_date"); put("type", "date"); put("required", true); put("sensitivity", "general") },
+                buildJsonObject { put("id", "child_count"); put("type", "number"); put("required", true); put("sensitivity", "general") },
+                buildJsonObject { put("id", "has_consent"); put("type", "boolean"); put("required", true); put("sensitivity", "general") },
+                buildJsonObject { put("id", "my_number_secret"); put("type", "text"); put("required", false); put("sensitivity", "restricted") },
+            )))
+        }.toString()
+        val answersJson = buildJsonObject {
+            put("full_name", "Sorane Taro")
+            put("birth_date", "1990-04-01")
+            put("child_count", 2)
+            put("has_consent", true)
+            put("individual_number", "123456789012")
+            put("my_number_secret", "must-not-appear")
+        }.toString()
+
+        val pinJson = DeterministicCbor.buildApplicationPayloadPin(formJson, answersJson, "ent_android_1", now)
+        val verifiedJson = DeterministicCbor.verifyApplicationPayloadPin(formJson, pinJson)
+        assertTrue(verifiedJson.contains("\"procedure_id\":\"android-sample-v1\""))
+        assertTrue(verifiedJson.contains("\"field_count\":4"))
+        assertFalse(verifiedJson.contains("individual_number"))
+        assertFalse(verifiedJson.contains("my_number_secret"))
+
+        assertFailsWith<Exception> {
+            DeterministicCbor.verifyApplicationPayloadPin(formJson, """{"schema":"bad"}""")
+        }
+        assertFailsWith<Exception> {
+            DeterministicCbor.buildApplicationPayloadPin(
+                formJson,
+                """{"full_name":"Taro","birth_date":"1990-04-01","child_count":1.5,"has_consent":true}""",
+                "ent_float",
+                now,
+            )
+        }
+
+        val sealed = sealProcedureResponseWithForm(
+            manifestJson,
+            formJson,
+            "a".repeat(64),
+            "roster_android_01",
+            "ent_android_1",
+            answersJson,
+            (now + 5).toULong(),
+        )
+        val openedJson = openProcedureResponseJson(sealed.coseBytes, org.exportJson(), (now + 10).toULong())
+        val openedObj = kotlinx.serialization.json.Json.parseToJsonElement(openedJson) as kotlinx.serialization.json.JsonObject
+        val embeddedPinJson = openedObj.getValue("application_payload_cbor").toString()
+        val embeddedVerified = DeterministicCbor.verifyApplicationPayloadPin(formJson, embeddedPinJson)
+        assertTrue(embeddedVerified.contains("\"procedure_id\":\"android-sample-v1\""))
     }
 }

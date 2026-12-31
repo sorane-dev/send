@@ -1700,12 +1700,45 @@ pub fn has_only_pqc_recipient_wraps(cose_bytes: &[u8]) -> bool {
     uses_only_pqc_wraps(recipients)
 }
 
-pub fn open_delivery_envelope_with_manifest(
+struct VerifiedRawEnvelope {
+    envelope_id: EnvelopeId,
+    sender_did: DidJwk,
+    recipient_did: DidJwk,
+    doc_id: String,
+    content_type: String,
+    verified_payload: Vec<u8>,
+    matched_subkey: Option<send_types::ManifestSigningKey>,
+    sign1_kid: Option<String>,
+    root_kid: String,
+}
+
+/// Opens and cryptographically verifies a Spot v2 procedure response envelope (`application/vnd.sorane.spot-v2+json`),
+/// returning its envelope ID and raw JSON payload.
+pub fn open_procedure_response_json(
+    cose_bytes: &[u8],
+    recipient_keys: &[&EncryptionPrivateKey],
+    expected_recipient_did: &DidJwk,
+    now_sec: u64,
+) -> Result<(EnvelopeId, serde_json::Value), CoseError> {
+    let opts = OpenEnvelopeOptions::new(now_sec);
+    let raw = open_delivery_envelope_raw(cose_bytes, recipient_keys, expected_recipient_did, &opts)?;
+    if raw.content_type != "application/vnd.sorane.spot-v2+json" {
+        return Err(CoseError::Malformed(format!(
+            "expected application/vnd.sorane.spot-v2+json, got {}",
+            raw.content_type
+        )));
+    }
+    let payload: serde_json::Value = serde_json::from_slice(&raw.verified_payload)
+        .map_err(|e| CoseError::Malformed(e.to_string()))?;
+    Ok((raw.envelope_id, payload))
+}
+
+fn open_delivery_envelope_raw(
     cose_bytes: &[u8],
     recipient_keys: &[&EncryptionPrivateKey],
     expected_recipient_did: &DidJwk,
     opts: &OpenEnvelopeOptions<'_>,
-) -> Result<OpenedEnvelopeWithActor, CoseError> {
+) -> Result<VerifiedRawEnvelope, CoseError> {
     let now_sec = opts.now_sec;
     let doc_sha256 = opts.doc_sha256;
 
@@ -1987,9 +2020,41 @@ pub fn open_delivery_envelope_with_manifest(
     if inner_sender != Some(sender_did.as_str()) || inner_iat.is_none() {
         return Err(CoseError::InvalidSignature);
     }
-    let wire_for_hash: serde_json::Value = serde_json::from_slice(&verified.payload)
+    Ok(VerifiedRawEnvelope {
+        envelope_id,
+        sender_did,
+        recipient_did,
+        doc_id,
+        content_type,
+        verified_payload: verified.payload,
+        matched_subkey: matched_subkey.cloned(),
+        sign1_kid,
+        root_kid,
+    })
+}
+
+pub fn open_delivery_envelope_with_manifest(
+    cose_bytes: &[u8],
+    recipient_keys: &[&EncryptionPrivateKey],
+    expected_recipient_did: &DidJwk,
+    opts: &OpenEnvelopeOptions<'_>,
+) -> Result<OpenedEnvelopeWithActor, CoseError> {
+    let now_sec = opts.now_sec;
+    let doc_sha256 = opts.doc_sha256;
+    let VerifiedRawEnvelope {
+        envelope_id,
+        sender_did,
+        recipient_did,
+        doc_id,
+        content_type,
+        verified_payload,
+        matched_subkey,
+        sign1_kid,
+        root_kid,
+    } = open_delivery_envelope_raw(cose_bytes, recipient_keys, expected_recipient_did, opts)?;
+    let wire_for_hash: serde_json::Value = serde_json::from_slice(&verified_payload)
         .map_err(|e| CoseError::Malformed(e.to_string()))?;
-    let payload: DeliveryPayload = serde_json::from_slice(&verified.payload)
+    let payload: DeliveryPayload = serde_json::from_slice(&verified_payload)
         .map_err(|e| CoseError::Malformed(e.to_string()))?;
     if let Some(exp) = payload.expires_at
         && exp < now_sec
@@ -2016,7 +2081,7 @@ pub fn open_delivery_envelope_with_manifest(
             &recipient_did,
             opts.recipient_aliases,
             sign1_kid.as_deref().unwrap_or(&subkey.id),
-            subkey,
+            &subkey,
             &payload,
             Some(effective_doc_sha),
             manifest,

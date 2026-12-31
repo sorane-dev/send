@@ -4,6 +4,10 @@
 
 use base64ct::{Base64, Base64UrlUnpadded, Encoding};
 use ciborium::Value;
+use send_crypto::application_payload::{
+    ApplicationPayloadError, build_application_payload_pin_from_spot_form,
+    verify_application_payload_pin,
+};
 use send_crypto::cbor::{
     CborError, decode_deterministic_cbor, encode_cbor, encode_deterministic_cbor,
 };
@@ -79,6 +83,19 @@ impl From<serde_json::Error> for CryptoFfiError {
 impl From<CborError> for CryptoFfiError {
     fn from(e: CborError) -> Self {
         Self::Crypto { msg: e.to_string() }
+    }
+}
+
+impl From<ApplicationPayloadError> for CryptoFfiError {
+    fn from(e: ApplicationPayloadError) -> Self {
+        match e {
+            ApplicationPayloadError::Json(_)
+            | ApplicationPayloadError::Invalid(_)
+            | ApplicationPayloadError::FloatDisallowed => Self::InvalidInput { msg: e.to_string() },
+            ApplicationPayloadError::Cbor(_) | ApplicationPayloadError::Mismatch(_) => {
+                Self::Crypto { msg: e.to_string() }
+            }
+        }
     }
 }
 
@@ -368,6 +385,85 @@ pub fn seal_procedure_response(
         envelope_id: eid.to_string(),
         cose_bytes,
     })
+}
+
+/// Deterministically compiles a `SpotFormV2` JSON into RFC 8610 CDDL and builds a
+/// canonical `sorane.application.payload.v1` dCBOR pin JSON (stripping My Number keys).
+#[uniffi::export]
+pub fn build_application_payload_pin_json(
+    form_json: &str,
+    answers_json: &str,
+    entry_id: &str,
+    now_sec: u64,
+) -> Result<String, CryptoFfiError> {
+    let (pin, _) =
+        build_application_payload_pin_from_spot_form(form_json, answers_json, entry_id, now_sec)?;
+    Ok(serde_json::to_string(&pin)?)
+}
+
+/// Verifies a `SpotApplicationPayloadPin` JSON against the compiled `SpotFormV2` CDDL digest
+/// and canonical RFC 8949 Section 4.2 dCBOR bytes, returning a verified JSON summary.
+#[uniffi::export]
+pub fn verify_application_payload_pin_json(
+    form_json: &str,
+    pin_json: &str,
+) -> Result<String, CryptoFfiError> {
+    let summary = verify_application_payload_pin(form_json, pin_json)?;
+    Ok(serde_json::to_string(&summary)?)
+}
+
+/// Seals a Spot v2 procedure response with an embedded canonical `application_payload_cbor` pin
+/// computed from the verified `SpotFormV2` JSON and normalized answers JSON.
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn seal_procedure_response_with_form(
+    recipient_manifest_json: &str,
+    form_json: &str,
+    form_sha256: &str,
+    roster_id: &str,
+    entry_id: &str,
+    answers_json: &str,
+    now_sec: u64,
+) -> Result<SealedEnvelope, CryptoFfiError> {
+    let manifest: EndpointManifest = serde_json::from_str(recipient_manifest_json)?;
+    let answers: serde_json::Map<String, serde_json::Value> = serde_json::from_str(answers_json)?;
+    let (pin, _) =
+        build_application_payload_pin_from_spot_form(form_json, answers_json, entry_id, now_sec)?;
+    let sender = Es256SigningKeyPair::generate()?;
+    let payload = serde_json::json!({
+        "form_sha256": form_sha256,
+        "roster_id": roster_id,
+        "entry_id": entry_id,
+        "submitted_at": now_sec,
+        "general_values": answers,
+        "restricted_envelopes": {},
+        "application_payload_cbor": pin,
+    });
+    let (eid, cose_bytes) = send_crypto::cose::seal_procedure_response(
+        &sender, &manifest, entry_id, &payload, now_sec,
+    )?;
+    Ok(SealedEnvelope {
+        envelope_id: eid.to_string(),
+        cose_bytes,
+    })
+}
+
+/// Opens a Spot v2 procedure response envelope (`application/vnd.sorane.spot-v2+json`) and returns
+/// its verified JSON payload string (including any embedded `application_payload_cbor` pin).
+#[uniffi::export]
+pub fn open_procedure_response_json(
+    cose_bytes: Vec<u8>,
+    recipient_identity_json: &str,
+    now_sec: u64,
+) -> Result<String, CryptoFfiError> {
+    let recipient: IdentityBundleJson = serde_json::from_str(recipient_identity_json)?;
+    let (_, payload) = send_crypto::cose::open_procedure_response_json(
+        &cose_bytes,
+        &[&recipient.encryption],
+        &recipient.signing.did,
+        now_sec,
+    )?;
+    Ok(serde_json::to_string(&payload)?)
 }
 
 #[uniffi::export]
@@ -2760,5 +2856,54 @@ mod tests {
         assert!(
             decode_deterministic_cbor_json(vec![0xa2, 0x61, 0x62, 0x01, 0x61, 0x61, 0x02]).is_err()
         );
+    }
+
+    #[test]
+    fn application_payload_ffi_round_trip_and_seal_with_form() {
+        let now_sec: u64 = 1_780_000_000;
+        let org = generate_identity_json().unwrap();
+        let org_info = inspect_identity(&org).unwrap();
+        let relays = r#"[{"priority":1,"url":"https://send.sorane.dev/api/delivery/v1","provider":"cloudflare"}]"#;
+        let manifest_json = build_and_sign_manifest(&org, 1, relays, now_sec, 3600).unwrap();
+        let form_json = format!(
+            r#"{{"id":"spot-ffi-1","rosterId":"roster_ffi_01","receiverDid":"{}","procedure":{{"id":"ffi-sample-v1","version":"1.0.0"}},"fields":[{{"id":"full_name","type":"text","required":true,"sensitivity":"general"}},{{"id":"birth_date","type":"date","required":true,"sensitivity":"general"}},{{"id":"child_count","type":"number","required":true,"sensitivity":"general"}},{{"id":"has_consent","type":"boolean","required":true,"sensitivity":"general"}},{{"id":"bank_kind","type":"select","required":true,"options":["domestic","yucho"],"sensitivity":"general"}},{{"id":"tags","type":"multiselect","required":false,"options":["urgent","mail"],"sensitivity":"general"}},{{"id":"my_number_secret","type":"text","required":false,"sensitivity":"restricted","allowed_roles":["my_number_officer"]}}]}}"#,
+            org_info.did
+        );
+        let answers_json = r#"{"full_name":"Sorane Taro","birth_date":"1990-04-01","child_count":2,"has_consent":true,"bank_kind":"domestic","tags":["mail"],"individual_number":"123456789012"}"#;
+
+        let pin_json =
+            build_application_payload_pin_json(&form_json, answers_json, "ent_ffi_1", now_sec)
+                .unwrap();
+        let verified_json = verify_application_payload_pin_json(&form_json, &pin_json).unwrap();
+        let summary: serde_json::Value = serde_json::from_str(&verified_json).unwrap();
+        assert_eq!(summary["procedure_id"], "ffi-sample-v1");
+        assert_eq!(summary["field_count"], 6);
+
+        let sealed = seal_procedure_response_with_form(
+            &manifest_json,
+            &form_json,
+            &"a".repeat(64),
+            "roster_ffi_01",
+            "ent_ffi_1",
+            answers_json,
+            now_sec + 5,
+        )
+        .unwrap();
+        let opened_json =
+            open_procedure_response_json(sealed.cose_bytes, &org, now_sec + 10).unwrap();
+        let opened_payload: serde_json::Value = serde_json::from_str(&opened_json).unwrap();
+        let embedded_pin = opened_payload
+            .get("application_payload_cbor")
+            .expect("embedded application_payload_cbor pin");
+        let embedded_verified = verify_application_payload_pin_json(
+            &form_json,
+            &serde_json::to_string(embedded_pin).unwrap(),
+        )
+        .unwrap();
+        let embedded_summary: serde_json::Value =
+            serde_json::from_str(&embedded_verified).unwrap();
+        assert_eq!(embedded_summary["procedure_id"], "ffi-sample-v1");
+        assert_eq!(embedded_summary["field_count"], 6);
+        assert!(verify_application_payload_pin_json(&form_json, r#"{"schema":"bad"}"#).is_err());
     }
 }

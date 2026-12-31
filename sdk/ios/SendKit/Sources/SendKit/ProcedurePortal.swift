@@ -135,7 +135,13 @@ public enum ProcedureAnswerValue: Equatable, Sendable {
     fileprivate var jsonObject: Any {
         switch self {
         case let .string(s): return s
-        case let .number(n): return n
+        case let .number(n):
+            if n.isFinite && n.truncatingRemainder(dividingBy: 1) == 0 &&
+                n >= Double(Int64.min) && n <= Double(Int64.max)
+            {
+                return Int64(n)
+            }
+            return n
         case let .bool(b): return b
         case let .stringArray(arr): return arr
         }
@@ -245,6 +251,7 @@ public struct OpenOnlineProcedure: Equatable, Sendable {
     internal let formDigest: String
     internal let rosterId: String
     internal let manifestJson: String
+    internal let verifiedFormJson: String
 
     public func normalize(_ answers: [String: ProcedureAnswerValue]) throws -> [String: ProcedureAnswerValue] {
         var result: [String: ProcedureAnswerValue] = [:]
@@ -386,7 +393,8 @@ public final class OnlineProcedureClient: @unchecked Sendable {
             owner: owner,
             formDigest: digest,
             rosterId: try reqString(form, "rosterId"),
-            manifestJson: manifestJson
+            manifestJson: manifestJson,
+            verifiedFormJson: payload
         )
     }
 
@@ -401,8 +409,9 @@ public final class OnlineProcedureClient: @unchecked Sendable {
         var nonce = Data(count: 12)
         for i in 0..<12 { nonce[i] = UInt8.random(in: 0...255) }
         let entryId = "ent_\(base64UrlEncode(nonce))"
-        return try sealProcedureResponse(
+        return try sealProcedureResponseWithForm(
             recipientManifestJson: form.manifestJson,
+            formJson: form.verifiedFormJson,
             formSha256: form.formDigest,
             rosterId: form.rosterId,
             entryId: entryId,
@@ -1180,6 +1189,30 @@ public enum DeterministicCbor {
 
     public static func decodeToJson(_ data: Data) throws -> String {
         try decodeDeterministicCborJson(cborBytes: data)
+    }
+
+    public static func buildApplicationPayloadPin(
+        formJson: String,
+        answersJson: String,
+        entryId: String,
+        nowSec: UInt64
+    ) throws -> String {
+        try buildApplicationPayloadPinJson(
+            formJson: formJson,
+            answersJson: answersJson,
+            entryId: entryId,
+            nowSec: nowSec
+        )
+    }
+
+    public static func verifyApplicationPayloadPin(
+        formJson: String,
+        pinJson: String
+    ) throws -> String {
+        try verifyApplicationPayloadPinJson(
+            formJson: formJson,
+            pinJson: pinJson
+        )
     }
 }
 

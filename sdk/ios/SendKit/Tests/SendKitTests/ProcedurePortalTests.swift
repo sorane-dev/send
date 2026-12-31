@@ -162,4 +162,68 @@ final class ProcedurePortalTests: XCTestCase {
         XCTAssertThrowsError(try DeterministicCbor.encodeJson(#"{"x":1.5}"#))
         XCTAssertThrowsError(try DeterministicCbor.decodeToJson(Data([0xa2, 0x61, 0x62, 0x01, 0x61, 0x61, 0x02])))
     }
+
+    func testApplicationPayloadPinRoundTripAndSealWithForm() throws {
+        let now: UInt64 = 1_780_000_000
+        let org = try SendIdentity.generate()
+        let relaysJson = #"[{"priority":1,"url":"https://send.sorane.dev/api/delivery/v1","provider":"cloudflare"}]"#
+        let manifestJson = try buildAndSignManifest(
+            identityJson: org.exportJson(),
+            seq: 1,
+            relaysJson: relaysJson,
+            nowSec: now,
+            ttlSec: 3600
+        )
+        let formJson = """
+        {"id":"spot-ios-1","rosterId":"roster_ios_01","receiverDid":"\(org.did)","procedure":{"id":"ios-sample-v1","version":"1.0.0"},"fields":[{"id":"full_name","type":"text","required":true,"sensitivity":"general"},{"id":"birth_date","type":"date","required":true,"sensitivity":"general"},{"id":"child_count","type":"number","required":true,"sensitivity":"general"},{"id":"has_consent","type":"boolean","required":true,"sensitivity":"general"},{"id":"my_number_secret","type":"text","required":false,"sensitivity":"restricted"}]}
+        """
+        let answersJson = """
+        {"full_name":"Sorane Taro","birth_date":"1990-04-01","child_count":2,"has_consent":true,"individual_number":"123456789012","my_number_secret":"must-not-appear"}
+        """
+
+        let pinJson = try DeterministicCbor.buildApplicationPayloadPin(
+            formJson: formJson,
+            answersJson: answersJson,
+            entryId: "ent_ios_1",
+            nowSec: now
+        )
+        let verifiedJson = try DeterministicCbor.verifyApplicationPayloadPin(formJson: formJson, pinJson: pinJson)
+        XCTAssertTrue(verifiedJson.contains(#""procedure_id":"ios-sample-v1""#))
+        XCTAssertTrue(verifiedJson.contains(#""field_count":4"#))
+        XCTAssertFalse(verifiedJson.contains("individual_number"))
+        XCTAssertFalse(verifiedJson.contains("my_number_secret"))
+
+        XCTAssertThrowsError(try DeterministicCbor.verifyApplicationPayloadPin(formJson: formJson, pinJson: #"{"schema":"bad"}"#))
+        XCTAssertThrowsError(try DeterministicCbor.buildApplicationPayloadPin(
+            formJson: formJson,
+            answersJson: #"{"full_name":"Taro","birth_date":"1990-04-01","child_count":1.5,"has_consent":true}"#,
+            entryId: "ent_float",
+            nowSec: now
+        ))
+
+        let sealed = try sealProcedureResponseWithForm(
+            recipientManifestJson: manifestJson,
+            formJson: formJson,
+            formSha256: String(repeating: "a", count: 64),
+            rosterId: "roster_ios_01",
+            entryId: "ent_ios_1",
+            answersJson: answersJson,
+            nowSec: now + 5
+        )
+        let openedJson = try openProcedureResponseJson(
+            coseBytes: sealed.coseBytes,
+            recipientIdentityJson: org.exportJson(),
+            nowSec: now + 10
+        )
+        let openedData = try XCTUnwrap(openedJson.data(using: .utf8))
+        let openedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: openedData) as? [String: Any])
+        let pinObj = try XCTUnwrap(openedObj["application_payload_cbor"])
+        let pinData = try JSONSerialization.data(withJSONObject: pinObj)
+        let embeddedPinJson = try XCTUnwrap(String(data: pinData, encoding: .utf8))
+        let embeddedVerified = try DeterministicCbor.verifyApplicationPayloadPin(
+            formJson: formJson,
+            pinJson: embeddedPinJson
+        )
+        XCTAssertTrue(embeddedVerified.contains(#""procedure_id":"ios-sample-v1""#))
+    }
 }

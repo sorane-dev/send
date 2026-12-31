@@ -761,6 +761,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest_with_agents(
     ): Int
+    external fun uniffi_send_crypto_ffi_checksum_func_build_application_payload_pin_json(
+    ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_build_oid4vp_mdoc_transcript(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_build_strict_dcql_query(
@@ -795,11 +797,15 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_open_envelope_with_manifest(
     ): Int
+    external fun uniffi_send_crypto_ffi_checksum_func_open_procedure_response_json(
+    ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_seal_envelope(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_seal_procedure_response(
+    ): Int
+    external fun uniffi_send_crypto_ffi_checksum_func_seal_procedure_response_with_form(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_sign_challenge(
     ): Int
@@ -808,6 +814,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_send_crypto_ffi_checksum_func_validate_oid4vp_dcql_policy(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_verify_agent_delegation_json(
+    ): Int
+    external fun uniffi_send_crypto_ffi_checksum_func_verify_application_payload_pin_json(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_verify_approval_attestation_json(
     ): Int
@@ -911,6 +919,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_build_and_sign_manifest_with_agents(`identityJson`: RustBuffer.ByValue,`seq`: Long,`relaysJson`: RustBuffer.ByValue,`agentSigningKeysJson`: RustBuffer.ByValue,`extraEncryptionKeysJson`: RustBuffer.ByValue,`nowSec`: Long,`ttlSec`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_send_crypto_ffi_fn_func_build_application_payload_pin_json(`formJson`: RustBuffer.ByValue,`answersJson`: RustBuffer.ByValue,`entryId`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_build_oid4vp_mdoc_transcript(`clientId`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`jwkThumbprint`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_build_strict_dcql_query(`queryId`: RustBuffer.ByValue,`docType`: RustBuffer.ByValue,`claims`: RustBuffer.ByValue,`statutoryBasis`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -945,11 +955,15 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_open_envelope_with_manifest(`coseBytes`: RustBuffer.ByValue,`recipientIdentityJson`: RustBuffer.ByValue,`senderManifestJson`: RustBuffer.ByValue,`recipientAliases`: RustBuffer.ByValue,`recipientSubmissionPolicyJson`: RustBuffer.ByValue,`requiredAction`: RustBuffer.ByValue,`docSha256`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_send_crypto_ffi_fn_func_open_procedure_response_json(`coseBytes`: RustBuffer.ByValue,`recipientIdentityJson`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_prepare_cose_sign1_tbs(`alg`: Long,`kid`: RustBuffer.ByValue,`externalAad`: RustBuffer.ByValue,`payload`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_seal_envelope(`senderIdentityJson`: RustBuffer.ByValue,`recipientManifestJson`: RustBuffer.ByValue,`docId`: RustBuffer.ByValue,`contentType`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,`docSha256`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_seal_procedure_response(`recipientManifestJson`: RustBuffer.ByValue,`formSha256`: RustBuffer.ByValue,`rosterId`: RustBuffer.ByValue,`entryId`: RustBuffer.ByValue,`answersJson`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_send_crypto_ffi_fn_func_seal_procedure_response_with_form(`recipientManifestJson`: RustBuffer.ByValue,`formJson`: RustBuffer.ByValue,`formSha256`: RustBuffer.ByValue,`rosterId`: RustBuffer.ByValue,`entryId`: RustBuffer.ByValue,`answersJson`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_sign_challenge(`identityJson`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`bucket`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -958,6 +972,8 @@ internal object UniffiLib {
     external fun uniffi_send_crypto_ffi_fn_func_validate_oid4vp_dcql_policy(`dcqlJson`: RustBuffer.ByValue,`isSignedRequest`: Byte,`statutoryBasis`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_verify_agent_delegation_json(`delegationVcJson`: RustBuffer.ByValue,`nowMs`: Long,`expectedPrincipalDid`: RustBuffer.ByValue,`expectedActorDid`: RustBuffer.ByValue,`expectedSigningKeyId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_send_crypto_ffi_fn_func_verify_application_payload_pin_json(`formJson`: RustBuffer.ByValue,`pinJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_verify_approval_attestation_json(`approvalJson`: RustBuffer.ByValue,`principalDid`: RustBuffer.ByValue,`recipientDid`: RustBuffer.ByValue,`docSha256Hex`: RustBuffer.ByValue,`delegationDigestHex`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
@@ -1125,6 +1141,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest_with_agents() and 0xFFFF) != 51650) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_send_crypto_ffi_checksum_func_build_application_payload_pin_json() and 0xFFFF) != 3891) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_build_oid4vp_mdoc_transcript() and 0xFFFF) != 34216) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1176,6 +1195,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_send_crypto_ffi_checksum_func_open_envelope_with_manifest() and 0xFFFF) != 42059) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_send_crypto_ffi_checksum_func_open_procedure_response_json() and 0xFFFF) != 26476) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs() and 0xFFFF) != 33246) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1183,6 +1205,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_seal_procedure_response() and 0xFFFF) != 1551) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_send_crypto_ffi_checksum_func_seal_procedure_response_with_form() and 0xFFFF) != 59871) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_sign_challenge() and 0xFFFF) != 42156) {
@@ -1195,6 +1220,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_agent_delegation_json() and 0xFFFF) != 57338) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_application_payload_pin_json() and 0xFFFF) != 28234) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_approval_attestation_json() and 0xFFFF) != 21167) {
@@ -3488,6 +3516,25 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     }
     
 
+        /**
+         * Deterministically compiles a `SpotFormV2` JSON into RFC 8610 CDDL and builds a
+         * canonical `sorane.application.payload.v1` dCBOR pin JSON (stripping My Number keys).
+         */
+    @Throws(CryptoFfiException::class) fun `buildApplicationPayloadPinJson`(`formJson`: kotlin.String, `answersJson`: kotlin.String, `entryId`: kotlin.String, `nowSec`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.uniffi_send_crypto_ffi_fn_func_build_application_payload_pin_json(
+    
+        
+        FfiConverterString.lower(`formJson`),
+        FfiConverterString.lower(`answersJson`),
+        FfiConverterString.lower(`entryId`),
+        FfiConverterULong.lower(`nowSec`),_status)
+}
+    )
+    }
+    
+
     @Throws(CryptoFfiException::class) fun `buildOid4vpMdocTranscript`(`clientId`: kotlin.String, `nonce`: kotlin.String, `jwkThumbprint`: kotlin.String?, `origin`: kotlin.String): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(CryptoFfiException) { _status ->
@@ -3738,6 +3785,24 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     
 
         /**
+         * Opens a Spot v2 procedure response envelope (`application/vnd.sorane.spot-v2+json`) and returns
+         * its verified JSON payload string (including any embedded `application_payload_cbor` pin).
+         */
+    @Throws(CryptoFfiException::class) fun `openProcedureResponseJson`(`coseBytes`: kotlin.ByteArray, `recipientIdentityJson`: kotlin.String, `nowSec`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.uniffi_send_crypto_ffi_fn_func_open_procedure_response_json(
+    
+        
+        FfiConverterByteArray.lower(`coseBytes`),
+        FfiConverterString.lower(`recipientIdentityJson`),
+        FfiConverterULong.lower(`nowSec`),_status)
+}
+    )
+    }
+    
+
+        /**
          * Builds the COSE protected header and `Sig_structure` so hardware keys
          * (iOS Secure Enclave / Android Keystore) can sign externally.
          */
@@ -3781,6 +3846,28 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     
         
         FfiConverterString.lower(`recipientManifestJson`),
+        FfiConverterString.lower(`formSha256`),
+        FfiConverterString.lower(`rosterId`),
+        FfiConverterString.lower(`entryId`),
+        FfiConverterString.lower(`answersJson`),
+        FfiConverterULong.lower(`nowSec`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Seals a Spot v2 procedure response with an embedded canonical `application_payload_cbor` pin
+         * computed from the verified `SpotFormV2` JSON and normalized answers JSON.
+         */
+    @Throws(CryptoFfiException::class) fun `sealProcedureResponseWithForm`(`recipientManifestJson`: kotlin.String, `formJson`: kotlin.String, `formSha256`: kotlin.String, `rosterId`: kotlin.String, `entryId`: kotlin.String, `answersJson`: kotlin.String, `nowSec`: kotlin.ULong): SealedEnvelope {
+            return FfiConverterTypeSealedEnvelope.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.uniffi_send_crypto_ffi_fn_func_seal_procedure_response_with_form(
+    
+        
+        FfiConverterString.lower(`recipientManifestJson`),
+        FfiConverterString.lower(`formJson`),
         FfiConverterString.lower(`formSha256`),
         FfiConverterString.lower(`rosterId`),
         FfiConverterString.lower(`entryId`),
@@ -3852,6 +3939,23 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
         FfiConverterOptionalString.lower(`expectedPrincipalDid`),
         FfiConverterOptionalString.lower(`expectedActorDid`),
         FfiConverterOptionalString.lower(`expectedSigningKeyId`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Verifies a `SpotApplicationPayloadPin` JSON against the compiled `SpotFormV2` CDDL digest
+         * and canonical RFC 8949 Section 4.2 dCBOR bytes, returning a verified JSON summary.
+         */
+    @Throws(CryptoFfiException::class) fun `verifyApplicationPayloadPinJson`(`formJson`: kotlin.String, `pinJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.uniffi_send_crypto_ffi_fn_func_verify_application_payload_pin_json(
+    
+        
+        FfiConverterString.lower(`formJson`),
+        FfiConverterString.lower(`pinJson`),_status)
 }
     )
     }

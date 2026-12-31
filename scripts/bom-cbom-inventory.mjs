@@ -91,6 +91,7 @@ export function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       evidence: {
         occurrences: [
           { location: 'crates/send-crypto/src/agility.rs' },
+          { location: 'crates/send-crypto/src/application_payload.rs' },
           { location: 'crates/send-crypto/src/ds5x1_profile.rs' },
           { location: 'crates/send-crypto/src/cose.rs' },
           { location: 'crates/send-crypto/src/chunked.rs' },

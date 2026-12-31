@@ -2384,6 +2384,21 @@ public func buildAndSignManifestWithAgents(identityJson: String, seq: UInt64, re
     )
 })
 }
+/**
+ * Deterministically compiles a `SpotFormV2` JSON into RFC 8610 CDDL and builds a
+ * canonical `sorane.application.payload.v1` dCBOR pin JSON (stripping My Number keys).
+ */
+public func buildApplicationPayloadPinJson(formJson: String, answersJson: String, entryId: String, nowSec: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_build_application_payload_pin_json(
+        FfiConverterString.lower(formJson),
+        FfiConverterString.lower(answersJson),
+        FfiConverterString.lower(entryId),
+        FfiConverterUInt64.lower(nowSec),uniffiCallStatus
+    )
+})
+}
 public func buildOid4vpMdocTranscript(clientId: String, nonce: String, jwkThumbprint: String?, origin: String)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
         uniffiCallStatus in
@@ -2430,12 +2445,28 @@ public func createOid4vpVerifierSessionJson(sessionId: String, verifierDid: Stri
     )
 })
 }
+public func decodeDeterministicCborJson(cborBytes: Data)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_decode_deterministic_cbor_json(
+        FfiConverterData.lower(cborBytes),uniffiCallStatus
+    )
+})
+}
 public func decryptOid4vpJwe(keyJson: String, jweCompact: String)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
         uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_decrypt_oid4vp_jwe(
         FfiConverterString.lower(keyJson),
         FfiConverterString.lower(jweCompact),uniffiCallStatus
+    )
+})
+}
+public func encodeDeterministicCborJson(jsonStr: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_encode_deterministic_cbor_json(
+        FfiConverterString.lower(jsonStr),uniffiCallStatus
     )
 })
 }
@@ -2550,6 +2581,20 @@ public func openEnvelopeWithManifest(coseBytes: Data, recipientIdentityJson: Str
 })
 }
 /**
+ * Opens a Spot v2 procedure response envelope (`application/vnd.sorane.spot-v2+json`) and returns
+ * its verified JSON payload string (including any embedded `application_payload_cbor` pin).
+ */
+public func openProcedureResponseJson(coseBytes: Data, recipientIdentityJson: String, nowSec: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_open_procedure_response_json(
+        FfiConverterData.lower(coseBytes),
+        FfiConverterString.lower(recipientIdentityJson),
+        FfiConverterUInt64.lower(nowSec),uniffiCallStatus
+    )
+})
+}
+/**
  * Builds the COSE protected header and `Sig_structure` so hardware keys
  * (iOS Secure Enclave / Android Keystore) can sign externally.
  */
@@ -2583,6 +2628,24 @@ public func sealProcedureResponse(recipientManifestJson: String, formSha256: Str
         uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_seal_procedure_response(
         FfiConverterString.lower(recipientManifestJson),
+        FfiConverterString.lower(formSha256),
+        FfiConverterString.lower(rosterId),
+        FfiConverterString.lower(entryId),
+        FfiConverterString.lower(answersJson),
+        FfiConverterUInt64.lower(nowSec),uniffiCallStatus
+    )
+})
+}
+/**
+ * Seals a Spot v2 procedure response with an embedded canonical `application_payload_cbor` pin
+ * computed from the verified `SpotFormV2` JSON and normalized answers JSON.
+ */
+public func sealProcedureResponseWithForm(recipientManifestJson: String, formJson: String, formSha256: String, rosterId: String, entryId: String, answersJson: String, nowSec: UInt64)throws  -> SealedEnvelope  {
+    return try  FfiConverterTypeSealedEnvelope_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_seal_procedure_response_with_form(
+        FfiConverterString.lower(recipientManifestJson),
+        FfiConverterString.lower(formJson),
         FfiConverterString.lower(formSha256),
         FfiConverterString.lower(rosterId),
         FfiConverterString.lower(entryId),
@@ -2638,6 +2701,19 @@ public func verifyAgentDelegationJson(delegationVcJson: String, nowMs: UInt64, e
         FfiConverterOptionString.lower(expectedPrincipalDid),
         FfiConverterOptionString.lower(expectedActorDid),
         FfiConverterOptionString.lower(expectedSigningKeyId),uniffiCallStatus
+    )
+})
+}
+/**
+ * Verifies a `SpotApplicationPayloadPin` JSON against the compiled `SpotFormV2` CDDL digest
+ * and canonical RFC 8949 Section 4.2 dCBOR bytes, returning a verified JSON summary.
+ */
+public func verifyApplicationPayloadPinJson(formJson: String, pinJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_verify_application_payload_pin_json(
+        FfiConverterString.lower(formJson),
+        FfiConverterString.lower(pinJson),uniffiCallStatus
     )
 })
 }
@@ -2753,12 +2829,30 @@ public func verifyOid4vpVerifierSessionResponseWithEncryption(sessionJson: Strin
     )
 })
 }
+public func verifyPortalPointer(token: String, organizerDid: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_verify_portal_pointer(
+        FfiConverterString.lower(token),
+        FfiConverterString.lower(organizerDid),uniffiCallStatus
+    )
+})
+}
 public func verifyProcedureForm(token: String, receiverDid: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
         uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_procedure_form(
         FfiConverterString.lower(token),
         FfiConverterString.lower(receiverDid),uniffiCallStatus
+    )
+})
+}
+public func verifyProcedurePortal(token: String, organizerDid: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_verify_procedure_portal(
+        FfiConverterString.lower(token),
+        FfiConverterString.lower(organizerDid),uniffiCallStatus
     )
 })
 }
@@ -2837,6 +2931,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest_with_agents() != 51650) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_build_application_payload_pin_json() != 3891) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_build_oid4vp_mdoc_transcript() != 34216) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2849,7 +2946,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_create_oid4vp_verifier_session_json() != 11074) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_decode_deterministic_cbor_json() != 14821) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_decrypt_oid4vp_jwe() != 44317) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_encode_deterministic_cbor_json() != 56359) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_extract_x5chain_der() != 2072) {
@@ -2882,6 +2985,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_open_envelope_with_manifest() != 42059) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_open_procedure_response_json() != 26476) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs() != 33246) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2889,6 +2995,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_seal_procedure_response() != 1551) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_seal_procedure_response_with_form() != 59871) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_sign_challenge() != 42156) {
@@ -2901,6 +3010,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_verify_agent_delegation_json() != 57338) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_verify_application_payload_pin_json() != 28234) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_verify_approval_attestation_json() != 21167) {
@@ -2936,7 +3048,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response_with_encryption() != 49574) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_verify_portal_pointer() != 9288) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_verify_procedure_form() != 33221) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_verify_procedure_portal() != 32664) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json() != 22770) {

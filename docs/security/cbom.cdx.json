@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:8f22c56b-b590-5800-bca8-b0247171f777",
+  "serialNumber": "urn:uuid:41b5499e-c726-5356-a3e1-4453e220c547",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -6185,6 +6185,9 @@
         "occurrences": [
           {
             "location": "crates/send-crypto/src/agility.rs"
+          },
+          {
+            "location": "crates/send-crypto/src/application_payload.rs"
           },
           {
             "location": "crates/send-crypto/src/ds5x1_profile.rs"
