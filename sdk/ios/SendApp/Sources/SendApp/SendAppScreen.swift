@@ -14,6 +14,7 @@ public struct SendAppScreen: View {
     @State private var selectedTab: Tab = .chats
     @State private var guide = LocalGuideSession()
     @State private var showSettings: Bool = false
+    @State private var activeRoute: ProcedureRoute?
 
     public init(viewModel: SendViewModel) {
         self.viewModel = viewModel
@@ -48,8 +49,87 @@ public struct SendAppScreen: View {
             .tag(Tab.wallet)
         }
         .tint(soraneBrandBlue)
+        .onOpenURL { url in
+            if let route = ProcedureRoute.parse(url: url.absoluteString) {
+                activeRoute = route
+            }
+        }
         .sheet(isPresented: $showSettings) {
             SettingsView(viewModel: viewModel)
+        }
+        .sheet(item: $activeRoute) { route in
+            switch route {
+            case let .portal(link):
+                ProcedurePortalView(link: link, onClose: { activeRoute = nil })
+            case let .form(id):
+                OnlineFormDirectSheet(formId: id, onClose: { activeRoute = nil })
+            }
+        }
+    }
+}
+
+private struct OnlineFormDirectSheet: View {
+    let formId: String
+    let onClose: () -> Void
+    @State private var form: OpenOnlineProcedure?
+    @State private var errorMessage: String?
+    @State private var answers: [String: ProcedureAnswerValue] = [:]
+    @State private var submittedId: String?
+
+    private let client = OnlineProcedureClient()
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let errorMessage {
+                        Text(errorMessage).foregroundStyle(.red).font(.footnote)
+                    } else if let form {
+                        Text(form.title).font(.headline)
+                        Text("主催者確認コード \(form.organizerCode)").font(.caption).foregroundStyle(.secondary)
+                        if let submittedId {
+                            Text("受付に送信しました（\(submittedId.prefix(16))）。").font(.title3.weight(.semibold))
+                            Button("閉じる", action: onClose).buttonStyle(.borderedProminent)
+                        } else {
+                            ForEach(form.questions) { q in
+                                TextField(q.label, text: Binding(
+                                    get: { answers[q.id]?.displayText ?? "" },
+                                    set: { answers[q.id] = .string($0) }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                            }
+                            Button("承認して暗号化送信") {
+                                Task {
+                                    do {
+                                        let sealed = try client.seal(form: form, answers: answers)
+                                        try await client.submit(form: form, sealed: sealed)
+                                        submittedId = sealed.envelopeId
+                                    } catch {
+                                        errorMessage = error.localizedDescription
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    } else {
+                        ProgressView()
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("フォームに回答")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("閉じる", action: onClose)
+                }
+            }
+            .task(id: formId) {
+                do {
+                    form = try await client.open(id: formId)
+                } catch {
+                    errorMessage = "フォームを開けませんでした: \(error.localizedDescription)"
+                }
+            }
         }
     }
 }

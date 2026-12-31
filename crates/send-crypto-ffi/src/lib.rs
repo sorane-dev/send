@@ -4,7 +4,9 @@
 
 use base64ct::{Base64, Base64UrlUnpadded, Encoding};
 use ciborium::Value;
-use send_crypto::cbor::encode_cbor;
+use send_crypto::cbor::{
+    CborError, decode_deterministic_cbor, encode_cbor, encode_deterministic_cbor,
+};
 use send_crypto::chunked::{ChunkDecryptor, ChunkEncryptor};
 use send_crypto::cose::{
     COSE_SIGN1_TAG, EncryptionPrivateKey, Es256SigningKeyPair, OpenEnvelopeOptions,
@@ -71,6 +73,12 @@ impl From<send_types::TypeError> for CryptoFfiError {
 impl From<serde_json::Error> for CryptoFfiError {
     fn from(e: serde_json::Error) -> Self {
         Self::InvalidInput { msg: e.to_string() }
+    }
+}
+
+impl From<CborError> for CryptoFfiError {
+    fn from(e: CborError) -> Self {
+        Self::Crypto { msg: e.to_string() }
     }
 }
 
@@ -187,22 +195,150 @@ pub fn key_hash_from_did_str(did: &str) -> Result<String, CryptoFfiError> {
     Ok(hash.to_string())
 }
 
-#[uniffi::export]
-pub fn verify_procedure_form(token: &str, receiver_did: &str) -> Result<String, CryptoFfiError> {
+fn verify_prefixed_cose_json(
+    token: &str,
+    prefix: &str,
+    expected_did: &str,
+    err_label: &str,
+) -> Result<String, CryptoFfiError> {
     let invalid = || CryptoFfiError::InvalidInput {
-        msg: "Invalid signed procedure form".into(),
+        msg: format!("Invalid {err_label}"),
     };
     if token.len() > 64 * 1024 {
         return Err(invalid());
     }
-    let encoded = token.strip_prefix("sorane-spot:").ok_or_else(invalid)?;
+    let encoded = token.strip_prefix(prefix).ok_or_else(invalid)?;
     let bytes = Base64UrlUnpadded::decode_vec(encoded).map_err(|_| invalid())?;
-    let did: DidJwk = receiver_did.parse()?;
+    let did: DidJwk = expected_did.parse()?;
     let signed = verify_cose_sign1(&bytes, &did.decode_public_jwk()?, &[])?;
-    if signed.kid.as_deref() != Some(&format!("{receiver_did}#root")) {
+    if signed.kid.as_deref() != Some(&format!("{expected_did}#root")) {
         return Err(invalid());
     }
     String::from_utf8(signed.payload).map_err(|_| invalid())
+}
+
+#[uniffi::export]
+pub fn verify_procedure_form(token: &str, receiver_did: &str) -> Result<String, CryptoFfiError> {
+    verify_prefixed_cose_json(token, "sorane-spot:", receiver_did, "signed procedure form")
+}
+
+#[uniffi::export]
+pub fn verify_procedure_portal(token: &str, organizer_did: &str) -> Result<String, CryptoFfiError> {
+    verify_prefixed_cose_json(
+        token,
+        "sorane-portal:",
+        organizer_did,
+        "signed procedure portal",
+    )
+}
+
+#[uniffi::export]
+pub fn verify_portal_pointer(token: &str, organizer_did: &str) -> Result<String, CryptoFfiError> {
+    verify_prefixed_cose_json(
+        token,
+        "sorane-portal-ptr:",
+        organizer_did,
+        "signed portal pointer",
+    )
+}
+
+fn json_to_cbor_no_float(value: &serde_json::Value) -> Result<Value, CryptoFfiError> {
+    match value {
+        serde_json::Value::Null => Ok(Value::Null),
+        serde_json::Value::Bool(b) => Ok(Value::Bool(*b)),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Value::Integer(u.into()))
+            } else if let Some(i) = n.as_i64() {
+                Ok(Value::Integer(i.into()))
+            } else {
+                Err(CryptoFfiError::InvalidInput {
+                    msg: "floating-point numbers are forbidden in deterministic application CBOR"
+                        .into(),
+                })
+            }
+        }
+        serde_json::Value::String(s) => Ok(Value::Text(s.clone())),
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_to_cbor_no_float(item)?);
+            }
+            Ok(Value::Array(out))
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                out.push((Value::Text(k.clone()), json_to_cbor_no_float(v)?));
+            }
+            Ok(Value::Map(out))
+        }
+    }
+}
+
+fn cbor_to_json_strict(value: &Value) -> Result<serde_json::Value, CryptoFfiError> {
+    match value {
+        Value::Null => Ok(serde_json::Value::Null),
+        Value::Bool(b) => Ok(serde_json::Value::Bool(*b)),
+        Value::Integer(int_val) => {
+            let i = i128::from(*int_val);
+            if let Ok(u) = u64::try_from(i) {
+                Ok(serde_json::Value::Number(serde_json::Number::from(u)))
+            } else if let Ok(s) = i64::try_from(i) {
+                Ok(serde_json::Value::Number(serde_json::Number::from(s)))
+            } else {
+                Err(CryptoFfiError::InvalidInput {
+                    msg: "CBOR integer out of JSON safe integer range".into(),
+                })
+            }
+        }
+        Value::Text(s) => Ok(serde_json::Value::String(s.clone())),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(cbor_to_json_strict(item)?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        Value::Map(entries) => {
+            let mut out = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                let Value::Text(key_str) = k else {
+                    return Err(CryptoFfiError::InvalidInput {
+                        msg: "deterministic CBOR JSON conversion requires text map keys".into(),
+                    });
+                };
+                out.insert(key_str.clone(), cbor_to_json_strict(v)?);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+        Value::Float(_) => Err(CryptoFfiError::InvalidInput {
+            msg: "floating-point values are forbidden in deterministic application CBOR".into(),
+        }),
+        Value::Bytes(_) => Err(CryptoFfiError::InvalidInput {
+            msg: "raw CBOR byte strings are not supported in JSON conversion".into(),
+        }),
+        Value::Tag(_, _) => Err(CryptoFfiError::InvalidInput {
+            msg: "CBOR tags are not supported in JSON conversion".into(),
+        }),
+        _ => Err(CryptoFfiError::InvalidInput {
+            msg: "unsupported CBOR value variant".into(),
+        }),
+    }
+}
+
+#[uniffi::export]
+pub fn encode_deterministic_cbor_json(json_str: &str) -> Result<Vec<u8>, CryptoFfiError> {
+    let parsed: serde_json::Value = serde_json::from_str(json_str)?;
+    let cbor_val = json_to_cbor_no_float(&parsed)?;
+    Ok(encode_deterministic_cbor(&cbor_val)?)
+}
+
+#[uniffi::export]
+pub fn decode_deterministic_cbor_json(cbor_bytes: Vec<u8>) -> Result<String, CryptoFfiError> {
+    let cbor_val = decode_deterministic_cbor(&cbor_bytes)?;
+    let json_val = cbor_to_json_strict(&cbor_val)?;
+    Ok(serde_json::to_string(&json_val)?)
 }
 
 #[uniffi::export]
@@ -2544,5 +2680,85 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sess_enc_res.documents.len(), 1);
+    }
+
+    #[test]
+    fn portal_and_pointer_verification_enforces_prefix_kid_and_did() {
+        let org = Es256SigningKeyPair::generate().unwrap();
+        let other = Es256SigningKeyPair::generate().unwrap();
+        let payload = br#"{"schema":"sorane.procedure.portal.v1","portal_id":"p1"}"#;
+        let ptr_payload = br#"{"schema":"sorane.procedure.portal.pointer.v1","seq":2}"#;
+
+        let portal_cose =
+            sign_cose_sign1(payload, &org, &format!("{}#root", org.did), &[], vec![]).unwrap();
+        let portal_token = format!(
+            "sorane-portal:{}",
+            Base64UrlUnpadded::encode_string(&portal_cose)
+        );
+
+        let verified = verify_procedure_portal(&portal_token, org.did.as_str()).unwrap();
+        assert_eq!(verified.as_bytes(), payload);
+
+        // Wrong prefix rejected
+        let wrong_prefix = format!(
+            "sorane-spot:{}",
+            Base64UrlUnpadded::encode_string(&portal_cose)
+        );
+        assert!(verify_procedure_portal(&wrong_prefix, org.did.as_str()).is_err());
+
+        // Wrong DID rejected
+        assert!(verify_procedure_portal(&portal_token, other.did.as_str()).is_err());
+
+        // Tampered signature rejected
+        let mut tampered_bytes = portal_cose.clone();
+        let last = tampered_bytes.len() - 1;
+        tampered_bytes[last] ^= 0xff;
+        let tampered_token = format!(
+            "sorane-portal:{}",
+            Base64UrlUnpadded::encode_string(&tampered_bytes)
+        );
+        assert!(verify_procedure_portal(&tampered_token, org.did.as_str()).is_err());
+
+        // Wrong kid rejected
+        let wrong_kid_cose =
+            sign_cose_sign1(payload, &org, &format!("{}#subkey-1", org.did), &[], vec![]).unwrap();
+        let wrong_kid_token = format!(
+            "sorane-portal:{}",
+            Base64UrlUnpadded::encode_string(&wrong_kid_cose)
+        );
+        assert!(verify_procedure_portal(&wrong_kid_token, org.did.as_str()).is_err());
+
+        // Pointer token round-trip & prefix enforcement
+        let ptr_cose =
+            sign_cose_sign1(ptr_payload, &org, &format!("{}#root", org.did), &[], vec![]).unwrap();
+        let ptr_token = format!(
+            "sorane-portal-ptr:{}",
+            Base64UrlUnpadded::encode_string(&ptr_cose)
+        );
+        let ptr_verified = verify_portal_pointer(&ptr_token, org.did.as_str()).unwrap();
+        assert_eq!(ptr_verified.as_bytes(), ptr_payload);
+        assert!(verify_portal_pointer(&portal_token, org.did.as_str()).is_err());
+    }
+
+    #[test]
+    fn deterministic_cbor_json_sorts_keys_round_trips_and_rejects_floats() {
+        let a = encode_deterministic_cbor_json(r#"{"b":1,"a":2}"#).unwrap();
+        let b = encode_deterministic_cbor_json(r#"{"a":2,"b":1}"#).unwrap();
+        assert_eq!(a, b);
+        // RFC 8949 §4.2 canonical map: a2 61 61 02 61 62 01
+        assert_eq!(a, vec![0xa2, 0x61, 0x61, 0x02, 0x61, 0x62, 0x01]);
+
+        let decoded = decode_deterministic_cbor_json(a).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(val["a"], 2);
+        assert_eq!(val["b"], 1);
+
+        // Floats strictly rejected on encode
+        assert!(encode_deterministic_cbor_json(r#"{"x":1.5}"#).is_err());
+
+        // Unsorted map bytes strictly rejected on decode (b before a)
+        assert!(
+            decode_deterministic_cbor_json(vec![0xa2, 0x61, 0x62, 0x01, 0x61, 0x61, 0x02]).is_err()
+        );
     }
 }
