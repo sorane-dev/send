@@ -164,6 +164,21 @@
             <button type="button" class="btn small-btn" data-start-preset="survey">＋ かんたん受付</button>
           </div>
         </section>
+
+        <!-- Organizer Scoped Procedure Portals (/app/guide/) -->
+        <section id="home-portals-section" class="portals-section hidden" aria-labelledby="home-portals-heading">
+          <div class="page-head mt-md">
+            <div>
+              <h2 id="home-portals-heading">対話窓口（ポータル）</h2>
+              <p class="small muted">複数の受付と FAQ を束ねて、相談から申請まで案内する対話ガイド URL・QR を発行します。</p>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="btn-portal-new" class="btn primary small-btn">＋ 対話窓口を作成</button>
+            </div>
+          </div>
+          <p id="home-portals-empty" class="small muted">まだ対話窓口がありません。「＋ 対話窓口を作成」から複数の受付と FAQ をまとめた窓口を作成できます。</p>
+          <ul id="home-portal-list" class="intake-grid"></ul>
+        </section>
       </section>
 
       <!-- Screen B: Create New Intake (2-step simple flow) -->
@@ -573,6 +588,7 @@
       <div id="detail-meta" class="small muted mb-sm"></div>
       <div id="detail-relation-box" class="relation-box hidden" role="status"></div>
       <dl id="detail-fields" class="detail-list"></dl>
+      <div id="detail-vc-box" class="detail-vc-box hidden" role="region" aria-label="デジタル証明書の発行"></div>
       <div id="detail-checkins" class="small muted mt-sm"></div>
       <div id="detail-history" class="detail-history hidden"></div>
       <div class="modal-actions mt-md">
@@ -692,6 +708,115 @@
       <div class="setting-block lab-link-block">
         <p class="small muted">チャット・証明書ウォレット・AI ガイド・PQC 監査などの研究機能は実験版で引き続き利用できます。</p>
         <a class="link-btn" href="../lab/">フル機能の実験版（Lab）を開く ↗</a>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Modal: Portal Editor & Publisher -->
+  <dialog id="modal-portal-editor" class="modal modal-wide" aria-labelledby="portal-editor-title">
+    <form id="form-portal-editor" class="modal-card stack-md">
+      <header class="modal-head">
+        <h2 id="portal-editor-title">新しい対話窓口（ポータル）を作成</h2>
+        <button type="button" class="icon-btn" data-close="modal-portal-editor" aria-label="閉じる">✕</button>
+      </header>
+      <p class="small muted">選んだ受付と FAQ を主催者鍵で署名して公開します。申請者はアカウント不要で相談→手続き勧奨→暗号化提出まで進められます。</p>
+
+      <div class="field">
+        <label for="portal-title">対話窓口の名前（必須）</label>
+        <input id="portal-title" type="text" maxlength="120" required placeholder="例: モデル市 災害支援・手続き窓口">
+      </div>
+      <div class="field">
+        <label for="portal-welcome">初期案内メッセージ（必須）</label>
+        <textarea id="portal-welcome" rows="2" maxlength="600" required></textarea>
+      </div>
+      <div class="field">
+        <label for="portal-quick-prompts">初期質問チップ（改行またはカンマ区切り・1〜6 件）</label>
+        <textarea id="portal-quick-prompts" rows="3" maxlength="480" required></textarea>
+      </div>
+
+      <fieldset class="portal-fieldset">
+        <legend>束ねる受付手続き（1 件以上選択）</legend>
+        <div id="portal-procedures-list" class="stack-sm"></div>
+      </fieldset>
+
+      <fieldset class="portal-fieldset">
+        <legend>窓口専用 FAQ（1 件以上）</legend>
+        <div id="portal-faq-list" class="stack-sm"></div>
+        <div class="btn-row mt-xs">
+          <button type="button" id="btn-portal-add-faq" class="btn small-btn">＋ FAQ を追加</button>
+          <label class="btn ghost small-btn">
+            faq.json を取り込む
+            <input id="input-portal-import-faq" type="file" accept="application/json,.json" hidden>
+          </label>
+        </div>
+      </fieldset>
+
+      <details class="details-box">
+        <summary>範囲外の案内・代表連絡先（任意）</summary>
+        <div class="stack-sm mt-sm">
+          <div class="field">
+            <label for="portal-out-of-scope">範囲外の質問への案内文</label>
+            <textarea id="portal-out-of-scope" rows="2" maxlength="400"></textarea>
+          </div>
+          <div class="field-grid-2">
+            <div class="field">
+              <label for="portal-contact-label">代表窓口名</label>
+              <input id="portal-contact-label" type="text" maxlength="120">
+            </div>
+            <div class="field">
+              <label for="portal-contact-phone">電話番号（任意）</label>
+              <input id="portal-contact-phone" type="text" maxlength="40" placeholder="例: 03-0000-0000">
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <p id="portal-error" class="error-text hidden" role="alert"></p>
+
+      <div id="portal-publish-result" class="portal-result-box hidden" role="status">
+        <strong>対話窓口を公開しました</strong>
+        <div class="copy-row mt-xs">
+          <input id="portal-published-url" type="url" readonly aria-label="公開した対話窓口 URL">
+          <button type="button" id="btn-portal-copy-url" class="btn primary small-btn">コピー</button>
+          <a id="portal-published-open" class="btn small-btn" href="#" target="_blank" rel="noopener noreferrer">開く ↗</a>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button type="submit" id="btn-portal-publish" class="btn primary">署名して対話窓口を公開</button>
+        <button type="button" class="btn" data-close="modal-portal-editor">閉じる</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Printable Portal QR Poster -->
+  <dialog id="modal-portal-qr" class="modal" aria-labelledby="portal-qr-heading">
+    <div class="modal-card">
+      <header class="modal-head">
+        <h2 id="portal-qr-heading">対話窓口 QR コード</h2>
+        <button type="button" class="icon-btn" data-close="modal-portal-qr" aria-label="閉じる">✕</button>
+      </header>
+      <div class="portal-qr-sheet">
+        <p class="qr-print-kicker">暗号化 対話相談・申請窓口</p>
+        <h3 id="portal-qr-print-title" class="qr-print-title"></h3>
+        <p id="portal-qr-print-welcome" class="small muted"></p>
+        <canvas id="portal-qr-canvas" aria-label="対話窓口 QR コード"></canvas>
+        <p id="portal-qr-print-url" class="mono small qr-print-url"></p>
+        <p id="portal-qr-print-code" class="small"></p>
+        <p id="portal-qr-print-org" class="small muted"></p>
+        <p id="portal-qr-expiry" class="small muted"></p>
+      </div>
+      <div class="field mt-sm">
+        <label for="portal-qr-url">対話窓口 URL</label>
+        <div class="copy-row">
+          <input id="portal-qr-url" type="url" readonly>
+          <button type="button" id="btn-portal-qr-copy" class="btn primary small-btn">コピー</button>
+        </div>
+      </div>
+      <div class="btn-row mt-md">
+        <button type="button" id="btn-portal-qr-print" class="btn primary flex-1">🖨 掲示用 QR を印刷</button>
+        <a id="portal-qr-open-link" class="btn" href="#" target="_blank" rel="noopener noreferrer">開く ↗</a>
+        <button type="button" class="btn" data-close="modal-portal-qr">閉じる</button>
       </div>
     </div>
   </dialog>

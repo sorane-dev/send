@@ -54,6 +54,7 @@ import {
   extractDisclosedClaimsFromVault,
   getWalletEncryptionKind,
   hasEncryptedWallet,
+  importIssuedCredentialToWallet,
   listWalletHintsForClaims,
   listWalletHintsForCredentials,
   seedDemoSyntheticWallet,
@@ -95,6 +96,8 @@ const byId = (id) => document.getElementById(id);
 const els = {
   portalTitle: byId('guide-portal-title'),
   organizerCode: byId('guide-organizer-code'),
+  importVcBtn: byId('btn-import-vc'),
+  importVcInput: byId('input-import-vc'),
   fontSizeBtn: byId('btn-font-size'),
   resetBtn: byId('btn-reset'),
   demoBanner: byId('demo-banner'),
@@ -980,7 +983,16 @@ function renderActiveFieldCard() {
         card.append(box);
       }
     } else {
-      card.append(el('p', 'guide-hint', 'ウォレットに対応するデジタル証明書がない場合は、下から写真・PDF を選んでください。'));
+      const box = el('div', 'guide-card guide-card-disclosure');
+      box.append(el('p', 'guide-card-body', '交付されたデジタル証明書（.sorane-vc.json）をお持ちの場合は、ウォレットに取り込んで最小開示で添付できます。'));
+      const importBtn = el('button', 'guide-btn secondary', '🪪 証明書ファイルを取り込む');
+      importBtn.type = 'button';
+      importBtn.addEventListener('click', () => els.importVcInput?.click());
+      const a = el('div', 'guide-card-actions');
+      a.append(importBtn);
+      box.append(a);
+      card.append(box);
+      card.append(el('p', 'guide-hint', '紙の証明書をお持ちの場合は、下から写真・PDF を選んでください。'));
     }
     if (isRosterCredentialAttachmentValue(proc.values[field.id])) {
       card.append(el('p', 'guide-card-meta', `現在の添付: ${formatApplicantAnswer(proc.values[field.id])}`));
@@ -1539,6 +1551,29 @@ async function init() {
       document.documentElement.setAttribute('data-font-size', 'large');
       els.fontSizeBtn.setAttribute('aria-pressed', 'true');
       els.fontSizeBtn.textContent = '文字を標準に戻す';
+    }
+  });
+  els.importVcBtn?.addEventListener('click', () => els.importVcInput?.click());
+  els.importVcInput?.addEventListener('change', async (event) => {
+    const file = event.target?.files?.[0];
+    if (event.target) event.target.value = '';
+    if (!file) return;
+    try {
+      const raw = JSON.parse(await file.text());
+      const hasWallet = hasEncryptedWallet();
+      const promptMsg = hasWallet
+        ? '既存の端末内ウォレットに追加するためのパスフレーズを入力してください（キャンセルで中止）：'
+        : '証明書を保護するウォレット用パスフレーズを設定してください：';
+      const defaultPass = state.mode === 'demo' ? DEMO_SYNTHETIC_WALLET_PASSPHRASE : '';
+      const pass = window.prompt(promptMsg, defaultPass);
+      if (pass === null) return;
+      const res = await importIssuedCredentialToWallet(raw, { passphrase: pass.trim() || defaultPass });
+      state.unlockedWallet = null;
+      setStatus(`証明書「${res.credential.title}」の署名を検証し、端末内ウォレットへ保存しました（合計 ${res.credentialCount} 件）。`);
+      appendMessage('assistant', `🪪 証明書「${res.credential.title}」の暗号署名を検証し、端末内ウォレットへ取り込みました。対応する申請の添付欄から最小開示で提出できます。`);
+      if (state.activeProcedure) renderActiveFieldCard();
+    } catch (error) {
+      setStatus(`証明書の取り込みに失敗しました：${error?.message || 'ファイル形式または署名を確認してください。'}`);
     }
   });
   els.resetBtn.addEventListener('click', resetConversation);

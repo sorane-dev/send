@@ -18,12 +18,130 @@ pub enum CborError {
     DepthExceeded,
     #[error("CBOR duplicate map key")]
     DuplicateMapKey,
+    #[error("non-deterministic CBOR encoding: {0}")]
+    NonDeterministic(String),
 }
 
 pub fn encode_cbor(value: &Value) -> Result<Vec<u8>, CborError> {
     let mut buf = Vec::new();
     ciborium::into_writer(value, &mut buf).map_err(|e| CborError::Decode(e.to_string()))?;
     Ok(buf)
+}
+
+fn push_canonical_head(buf: &mut Vec<u8>, major: u8, arg: u64) {
+    let prefix = major << 5;
+    if arg < 24 {
+        buf.push(prefix | (arg as u8));
+    } else if arg <= u8::MAX as u64 {
+        buf.push(prefix | 24);
+        buf.push(arg as u8);
+    } else if arg <= u16::MAX as u64 {
+        buf.push(prefix | 25);
+        buf.extend_from_slice(&(arg as u16).to_be_bytes());
+    } else if arg <= u32::MAX as u64 {
+        buf.push(prefix | 26);
+        buf.extend_from_slice(&(arg as u32).to_be_bytes());
+    } else {
+        buf.push(prefix | 27);
+        buf.extend_from_slice(&arg.to_be_bytes());
+    }
+}
+
+fn encode_dcbor_into(value: &Value, buf: &mut Vec<u8>, depth: usize) -> Result<(), CborError> {
+    if depth > MAX_CBOR_DEPTH {
+        return Err(CborError::DepthExceeded);
+    }
+    match value {
+        Value::Integer(int_val) => {
+            let i = i128::from(*int_val);
+            if i >= 0 {
+                let u = u64::try_from(i)
+                    .map_err(|_| CborError::NonDeterministic("integer exceeds u64".into()))?;
+                push_canonical_head(buf, 0, u);
+            } else {
+                let mag = u64::try_from(-1i128 - i).map_err(|_| {
+                    CborError::NonDeterministic("negative integer out of range".into())
+                })?;
+                push_canonical_head(buf, 1, mag);
+            }
+        }
+        Value::Bytes(bytes) => {
+            push_canonical_head(buf, 2, bytes.len() as u64);
+            buf.extend_from_slice(bytes);
+        }
+        Value::Text(text) => {
+            let bytes = text.as_bytes();
+            push_canonical_head(buf, 3, bytes.len() as u64);
+            buf.extend_from_slice(bytes);
+        }
+        Value::Array(items) => {
+            push_canonical_head(buf, 4, items.len() as u64);
+            for item in items {
+                encode_dcbor_into(item, buf, depth + 1)?;
+            }
+        }
+        Value::Map(entries) => {
+            let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let mut kb = Vec::new();
+                let mut vb = Vec::new();
+                encode_dcbor_into(k, &mut kb, depth + 1)?;
+                encode_dcbor_into(v, &mut vb, depth + 1)?;
+                encoded.push((kb, vb));
+            }
+            // RFC 8949 Section 4.2.1 bytewise lexicographic order of encoded keys
+            encoded.sort_by(|a, b| a.0.cmp(&b.0));
+            for pair in encoded.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    return Err(CborError::DuplicateMapKey);
+                }
+            }
+            push_canonical_head(buf, 5, encoded.len() as u64);
+            for (kb, vb) in encoded {
+                buf.extend_from_slice(&kb);
+                buf.extend_from_slice(&vb);
+            }
+        }
+        Value::Tag(tag, inner) => {
+            push_canonical_head(buf, 6, *tag);
+            encode_dcbor_into(inner, buf, depth + 1)?;
+        }
+        Value::Bool(false) => buf.push(0xf4),
+        Value::Bool(true) => buf.push(0xf5),
+        Value::Null => buf.push(0xf6),
+        Value::Float(_) => {
+            return Err(CborError::NonDeterministic(
+                "floating-point values are forbidden in deterministic application CBOR".into(),
+            ));
+        }
+        _ => {
+            return Err(CborError::NonDeterministic(
+                "unsupported CBOR value variant".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Encodes a CBOR value using RFC 8949 Section 4.2 Core Deterministic Encoding (dCBOR).
+pub fn encode_deterministic_cbor(value: &Value) -> Result<Vec<u8>, CborError> {
+    let mut buf = Vec::new();
+    encode_dcbor_into(value, &mut buf, 0)?;
+    Ok(buf)
+}
+
+/// Decodes and strictly validates RFC 8949 Section 4.2 Core Deterministic Encoding (dCBOR).
+/// Rejects non-canonical integer/length encodings, unsorted or duplicate map keys,
+/// indefinite-length items, floats, excessive nesting, and trailing bytes.
+pub fn decode_deterministic_cbor(bytes: &[u8]) -> Result<Value, CborError> {
+    let val = decode_cbor_exact(bytes)?;
+    let canonical = encode_deterministic_cbor(&val)?;
+    if canonical != bytes {
+        return Err(CborError::NonDeterministic(
+            "wire bytes do not match RFC 8949 Section 4.2 deterministic encoding".into(),
+        ));
+    }
+    Ok(val)
 }
 
 /// Iteratively scans raw CBOR wire bytes to enforce `MAX_CBOR_DEPTH` and definite-length
@@ -422,6 +540,57 @@ mod tests {
         assert!(matches!(
             validate_cbor_value(&Value::Null, MAX_CBOR_DEPTH + 1),
             Err(CborError::DepthExceeded)
+        ));
+    }
+
+    #[test]
+    fn enforces_rfc8949_deterministic_cbor_and_cross_runtime_vector() {
+        // RFC 8949 Section 4.2.1: bytewise lexicographic order puts 1-byte text key "z" (0x61 0x7a)
+        // BEFORE 2-byte text key "aa" (0x62 0x61 0x61), and uint 10 (0x0a) BEFORE uint 100 (0x18 0x64).
+        let map_unsorted = Value::Map(vec![
+            (Value::Text("aa".into()), Value::Integer(1.into())),
+            (Value::Text("z".into()), Value::Integer(2.into())),
+            (
+                Value::Text("date".into()),
+                Value::Tag(1004, Box::new(Value::Text("2026-10-01".into()))),
+            ),
+            (Value::Text("ok".into()), Value::Bool(true)),
+        ]);
+        let encoded = encode_deterministic_cbor(&map_unsorted).unwrap();
+        let decoded = decode_deterministic_cbor(&encoded).unwrap();
+        // Re-encoding decoded value is bit-identical
+        assert_eq!(encode_deterministic_cbor(&decoded).unwrap(), encoded);
+
+        // Expected canonical byte sequence (matches protocol/application-payload.ts test vector):
+        // a4 61 'z' 02 62 'a''a' 01 62 'o''k' f5 64 'd''a''t''e' d9 03ec 6a "2026-10-01"
+        let mut expected = vec![
+            0xa4, 0x61, b'z', 0x02, 0x62, b'a', b'a', 0x01, 0x62, b'o', b'k', 0xf5, 0x64, b'd',
+            b'a', b't', b'e', 0xd9, 0x03, 0xec, 0x6a,
+        ];
+        expected.extend_from_slice(b"2026-10-01");
+        assert_eq!(encoded, expected);
+
+        // Rejects non-canonical 1-byte integer encoding (0x18 0x01)
+        assert!(matches!(
+            decode_deterministic_cbor(&[0x18, 0x01]),
+            Err(CborError::NonDeterministic(_))
+        ));
+
+        // Rejects unsorted map keys: {"aa": 1, "z": 2}
+        let unsorted_wire = [0xa2, 0x62, b'a', b'a', 0x01, 0x61, b'z', 0x02];
+        assert!(matches!(
+            decode_deterministic_cbor(&unsorted_wire),
+            Err(CborError::NonDeterministic(_))
+        ));
+
+        // Rejects floating-point values
+        assert!(matches!(
+            encode_deterministic_cbor(&Value::Float(1.5)),
+            Err(CborError::NonDeterministic(_))
+        ));
+        assert!(matches!(
+            decode_deterministic_cbor(&[0xf9, 0x3c, 0x00]),
+            Err(CborError::NonDeterministic(_))
         ));
     }
 }

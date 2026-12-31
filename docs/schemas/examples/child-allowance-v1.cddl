@@ -1,0 +1,168 @@
+; SPDX-License-Identifier: MIT OR Apache-2.0
+; Example Domain CDDL Schema: Japanese Child Allowance (児童手当 認定請求書・添付書類)
+; Designed to cover municipal standard XML / Mynaportal (ぴったりサービス) fields,
+; including post-Oct 2024 multi-child rules (大学生年代 監護相当・生計費の負担についての確認書),
+; separate-residence custody statements (別居監護申立書), and pension/insurance proofs.
+;
+; Schema URI: https://send.sorane.dev/schemas/jp-child-allowance/v1
+; Base container: docs/schemas/application-payload-v1.cddl
+
+ChildAllowanceApplicationV1 = {
+  application_kind: "initial_claim" / "amount_revision" / "current_status_report",
+  municipality_code: jp-municipality-code,
+  claim_date: full-date,
+  claimant: ClaimantInfo,
+  ? spouse: SpouseInfo,
+  payout_account: PayoutAccount,
+  ; Eligible children (0..18 fiscal year end)
+  eligible_children: [1*20 EligibleChildEntry],
+  ; Optional college-age dependents (18..22 fiscal year end) for 3rd-child multi-child counting
+  ? multi_child_dependents: [* MultiChildDependentEntry],
+  ; Public pension enrollment classification (determines required insurance/pension proof)
+  pension_category: "national_pension" / "employees_pension" / "mutual_aid_national" / "mutual_aid_local" / "private_school_mutual_aid" / "other",
+  ? special_circumstances: SpecialCircumstances,
+  declaration_confirmed: true,
+}
+
+; Leading-zero preserving Japanese standard codes (never encoded as integers)
+jp-municipality-code = tstr .regexp "^[0-9]{6}$"
+jp-postal-code = tstr .regexp "^[0-9]{7}$"
+jp-bank-code = tstr .regexp "^[0-9]{4}$"
+jp-branch-code = tstr .regexp "^[0-9]{3}$"
+jp-account-number = tstr .regexp "^[0-9]{7}$"
+jp-yucho-symbol = tstr .regexp "^[0-9]{5}$"
+jp-yucho-number = tstr .regexp "^[0-9]{1,8}$"
+; Note: 12-digit My Number (個人番号) is NEVER placed in plaintext fields;
+; it must reside inside `restricted_blocks["my_number_officer"]`.
+
+; Preserves IVS / MJ kanji glyphs verbatim without destructive normalization
+PersonName = {
+  kanji: tstr .size (1..120),
+  kana: tstr .size (1..120),
+}
+
+JapaneseAddress = {
+  postal_code: jp-postal-code,
+  prefecture: tstr .size (1..16),
+  municipality: tstr .size (1..64),
+  street: tstr .size (1..128),
+  ? building: tstr .size (1..128),
+}
+
+ClaimantInfo = {
+  name: PersonName,
+  birth_date: full-date,
+  address: JapaneseAddress,
+  ? phone: tstr .regexp "^[0-9+-]{9,20}$",
+  ? workplace_name: tstr .size (1..128),
+  ? dv_protection_flag: bool,
+}
+
+SpouseInfo = {
+  name: PersonName,
+  birth_date: full-date,
+  cohabiting: bool,
+  ? address: JapaneseAddress,
+}
+
+; XML xs:choice equivalent: domestic bank vs Japan Post Bank (ゆうちょ銀行)
+PayoutAccount = DomesticBankAccount / YuchoBankAccount
+
+DomesticBankAccount = {
+  kind: "domestic_bank",
+  bank_code: jp-bank-code,
+  bank_name: tstr .size (1..64),
+  branch_code: jp-branch-code,
+  branch_name: tstr .size (1..64),
+  account_type: "ordinary" / "current" / "savings",
+  account_number: jp-account-number,
+  holder_kana: tstr .size (1..120),
+}
+
+YuchoBankAccount = {
+  kind: "yucho",
+  symbol: jp-yucho-symbol,
+  number: jp-yucho-number,
+  holder_kana: tstr .size (1..120),
+}
+
+EligibleChildEntry = {
+  child_seq: uint .ge 1,
+  name: PersonName,
+  birth_date: full-date,
+  relationship: "child" / "adopted_child" / "guardian_minor" / "other",
+  cohabiting: bool,
+  ? separate_address: JapaneseAddress,
+  ? abroad_study: bool,
+  custody_flag: bool,
+  livelihood_relation: "same_livelihood" / "maintaining",
+}
+
+MultiChildDependentEntry = {
+  dependent_seq: uint .ge 1,
+  name: PersonName,
+  birth_date: full-date,
+  occupation_status: "student" / "employed" / "unemployed" / "other",
+  ? expected_graduation_ym: tstr .regexp "^[0-9]{4}-[0-9]{2}$",
+  cohabiting: bool,
+  ? separate_address: JapaneseAddress,
+  custody_equivalent: bool,
+  living_expense_burden: bool,
+}
+
+SpecialCircumstances = {
+  ? separate_residence_reason: "job_transfer" / "schooling" / "medical" / "other",
+  ? divorce_in_progress: bool,
+  ? facility_or_foster: bool,
+  ? notes: tstr .size (0..1000),
+}
+
+; ============================================================================
+; Structured Attachment Sub-Schemas (carried via StructuredCborAttachment)
+; ============================================================================
+
+; Attachment A: 監護相当・生計費の負担についての確認書
+; Schema URI: https://send.sorane.dev/schemas/jp-child-allowance/custody-confirmation/v1
+CustodyAndExpenseConfirmationV1 = {
+  schema: "sorane.jp.child_allowance.custody_confirmation.v1",
+  confirmed_date: full-date,
+  claimant_name: PersonName,
+  dependents: [1*10 MultiChildDependentEntry],
+  annual_support_note: tstr .size (1..500),
+  declaration_confirmed: true,
+}
+
+; Attachment B: 別居監護申立書
+; Schema URI: https://send.sorane.dev/schemas/jp-child-allowance/separate-custody/v1
+SeparateResidenceCustodyStatementV1 = {
+  schema: "sorane.jp.child_allowance.separate_custody.v1",
+  statement_date: full-date,
+  claimant_name: PersonName,
+  separate_children: [1*10 {
+    name: PersonName,
+    birth_date: full-date,
+    address: JapaneseAddress,
+    start_date: full-date,
+    ? expected_end_date: full-date,
+    reason_category: "job_transfer" / "schooling" / "medical" / "other",
+    reason_detail: tstr .size (1..500),
+    visit_and_remittance_summary: tstr .size (1..500),
+  }],
+  declaration_confirmed: true,
+}
+
+; Attachment C: 職場の年金加入証明書（健康保険証代替・事業主証明）
+; Schema URI: https://send.sorane.dev/schemas/jp-child-allowance/pension-certificate/v1
+PensionEnrollmentCertificateV1 = {
+  schema: "sorane.jp.child_allowance.pension_certificate.v1",
+  issued_date: full-date,
+  insured_name: PersonName,
+  insured_birth_date: full-date,
+  pension_system: "employees_pension" / "mutual_aid_national" / "mutual_aid_local" / "private_school_mutual_aid",
+  employer_name: tstr .size (1..128),
+  ? corporate_number: tstr .regexp "^[0-9]{13}$",
+  enrolled_since: full-date,
+}
+
+; Base primitives referenced from application-payload-v1.cddl
+full-date = #6.1004(tstr .regexp "^[0-9]{4}-[0-9]{2}-[0-9]{2}$")

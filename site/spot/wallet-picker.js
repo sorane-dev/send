@@ -3,7 +3,13 @@
 // Reuses `/lab/`'s encrypted `sorane_send_wallet_vault_v1` and non-PII `sorane_send_wallet_index_v1`
 // without requiring Passkey / passphrase unlock on initial page load.
 
-import { sha256Hex } from '/app/protocol/cose-envelope.js';
+import {
+  base64UrlDecode,
+  base64UrlEncode,
+  sha256Hex,
+  toArrayBuffer,
+} from '/app/protocol/cose-envelope.js';
+import { publicJwkFromDidJwk } from '/app/protocol/delivery-envelope.js';
 import {
   evaluatePasskeyPrf,
   isWebAuthnSupported,
@@ -20,6 +26,7 @@ export const STORAGE_WALLET_CRED_INDEX = 'sorane_send_wallet_cred_index_v1';
 export const DEMO_SYNTHETIC_WALLET_PASSPHRASE = 'demo-wallet-pass';
 
 const TE = new TextEncoder();
+const TD = new TextDecoder('utf-8', { fatal: true });
 
 const CARD_TITLES = {
   MY_NUMBER_CARD: 'マイナンバーカード',
@@ -276,7 +283,39 @@ export async function buildCredentialAttachmentFromVault(unlockedVault, credenti
 
   const presentedAt = Math.floor(Date.now() / 1000);
   if (cred.format === 'dc+sd-jwt') {
-    const token = String(cred.presentation_token || `eyJhbGciOiJFUzI1NiIsInR5cCI6ImRjK3NkLWp3dCJ9.${btoa(unescape(encodeURIComponent(JSON.stringify({ vct: cred.vct, ...disclosedClaims })))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')}.demo`);
+    let token;
+    if (typeof cred.sd_jwt === 'string' && cred.sd_jwt.includes('~')) {
+      // Real RFC 9901 selective disclosure: include ONLY issuer JWT + disclosures for selected claims
+      const parts = cred.sd_jwt.split('~');
+      const issuerJwt = parts[0];
+      const selectedDisclosures = [];
+      const discMap = cred.disclosures && typeof cred.disclosures === 'object' ? cred.disclosures : null;
+      if (discMap) {
+        for (const key of claimKeys) {
+          if (Object.hasOwn(discMap, key) && typeof discMap[key] === 'string') {
+            selectedDisclosures.push(discMap[key]);
+          }
+        }
+      } else {
+        for (const seg of parts.slice(1)) {
+          if (!seg) continue;
+          try {
+            const parsed = JSON.parse(TD.decode(base64UrlDecode(seg)));
+            if (Array.isArray(parsed) && parsed.length === 3 && claimKeys.includes(parsed[1])) {
+              selectedDisclosures.push(seg);
+            }
+          } catch {
+            // Skip malformed trailing segment (e.g. kb-jwt)
+          }
+        }
+      }
+      token = `${issuerJwt}~${selectedDisclosures.join('~')}${selectedDisclosures.length ? '~' : ''}`;
+    } else {
+      token = String(
+        cred.presentation_token
+          || `eyJhbGciOiJFUzI1NiIsInR5cCI6ImRjK3NkLWp3dCJ9.${btoa(unescape(encodeURIComponent(JSON.stringify({ vct: cred.vct, ...disclosedClaims })))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')}.demo`,
+      );
+    }
     const sha256 = await sha256Hex(TE.encode(token));
     return {
       kind: 'credential_presentation',
@@ -306,6 +345,174 @@ export async function buildCredentialAttachmentFromVault(unlockedVault, credenti
     presented_at: presentedAt,
     sha256,
   };
+}
+
+async function sha256Base64Url(input) {
+  const digest = await crypto.subtle.digest('SHA-256', toArrayBuffer(TE.encode(input)));
+  return base64UrlEncode(new Uint8Array(digest));
+}
+
+/**
+ * Cryptographically verifies an issued SD-JWT VC artifact (`.sorane-vc.json` from `/app/` or `/lab/`):
+ * checks ES256 JWS signature against `did:jwk` `iss` and verifies every `_sd` disclosure digest.
+ */
+export async function parseAndVerifyIssuedCredentialArtifact(raw) {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('証明書ファイルの形式が不正です。');
+  }
+  const format = raw.format || 'dc+sd-jwt';
+  if (format !== 'dc+sd-jwt') {
+    throw new Error(`未対応の証明書形式です: ${String(format)}`);
+  }
+  const sdJwt = String(raw.sd_jwt || '').trim();
+  if (!sdJwt || !sdJwt.includes('~')) {
+    throw new Error('署名付き SD-JWT データ（sd_jwt）が含まれていません。');
+  }
+  const segments = sdJwt.split('~');
+  const issuerJwt = segments[0];
+  const jwtParts = issuerJwt.split('.');
+  if (jwtParts.length !== 3) {
+    throw new Error('SD-JWT の署名構造が不正です。');
+  }
+  const header = JSON.parse(TD.decode(base64UrlDecode(jwtParts[0])));
+  const payload = JSON.parse(TD.decode(base64UrlDecode(jwtParts[1])));
+  if (header?.alg !== 'ES256') {
+    throw new Error(`未対応の署名アルゴリズムです: ${String(header?.alg)}`);
+  }
+  if (typeof payload?.iss !== 'string' || !payload.iss.startsWith('did:jwk:')) {
+    throw new Error('発行者 DID（iss）が不正です。');
+  }
+  if (typeof payload?.vct !== 'string' || !payload.vct) {
+    throw new Error('証明書種別（vct）が欠落しています。');
+  }
+  if (raw.vct && raw.vct !== payload.vct) {
+    throw new Error('証明書の vct が署名内クレームと一致しません。');
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp === 'number' && payload.exp < nowSec) {
+    throw new Error('この証明書は有効期限切れです。');
+  }
+
+  // Verify ES256 signature against issuer did:jwk public key
+  const issuerPubJwk = publicJwkFromDidJwk(payload.iss);
+  const cryptoKey = await crypto.subtle.importKey(
+    'jwk',
+    issuerPubJwk,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['verify'],
+  );
+  const signingInput = TE.encode(`${jwtParts[0]}.${jwtParts[1]}`);
+  const sigBytes = base64UrlDecode(jwtParts[2]);
+  const validSig = await crypto.subtle.verify(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    cryptoKey,
+    toArrayBuffer(sigBytes),
+    toArrayBuffer(signingInput),
+  );
+  if (!validSig) {
+    throw new Error('証明書の暗号署名が検証できませんでした（改ざんの可能性があります）。');
+  }
+
+  // Verify all RFC 9901 disclosures against `_sd` digests
+  const sdSet = new Set(Array.isArray(payload._sd) ? payload._sd : []);
+  const reserved = new Set([
+    'iss', 'sub', 'aud', 'iat', 'exp', 'nbf', 'jti', 'vct', 'vct#integrity', 'cnf', 'status',
+    '_sd_alg', '_sd', '...', '__proto__', 'constructor', 'prototype',
+  ]);
+  /** @type {Record<string, unknown>} */
+  const verifiedClaims = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (!reserved.has(k)) verifiedClaims[k] = v;
+  }
+  /** @type {Record<string, string>} */
+  const verifiedDisclosures = {};
+  for (const seg of segments.slice(1)) {
+    if (!seg) continue;
+    const digest = await sha256Base64Url(seg);
+    if (!sdSet.has(digest)) {
+      throw new Error('開示クレームのダイジェストが署名内 _sd と一致しません。');
+    }
+    const tuple = JSON.parse(TD.decode(base64UrlDecode(seg)));
+    if (!Array.isArray(tuple) || tuple.length !== 3 || typeof tuple[1] !== 'string') {
+      throw new Error('開示クレームの形式が不正です。');
+    }
+    const claimName = tuple[1];
+    if (reserved.has(claimName)) {
+      throw new Error(`予約クレームの上書きは禁止されています: ${claimName}`);
+    }
+    verifiedClaims[claimName] = tuple[2];
+    verifiedDisclosures[claimName] = seg;
+  }
+
+  const expiresAt = typeof raw.expires_at === 'string' && raw.expires_at
+    ? raw.expires_at
+    : typeof payload.exp === 'number'
+      ? new Date(payload.exp * 1000).toISOString().slice(0, 10)
+      : '';
+
+  return {
+    id: String(raw.id || raw.credential_id || `vc_${(await sha256Hex(TE.encode(issuerJwt))).slice(0, 12)}`),
+    title: String(raw.title || `デジタル証明書（${payload.vct.split('/').pop() || 'VC'}）`),
+    issuer_name: String(raw.issuer_name || payload.iss.slice(0, 32)),
+    issuer_did: payload.iss,
+    format: 'dc+sd-jwt',
+    vct: payload.vct,
+    ...(typeof raw.doctype === 'string' && raw.doctype ? { doctype: raw.doctype } : {}),
+    expires_at: expiresAt,
+    claims: verifiedClaims,
+    sd_jwt: sdJwt,
+    disclosures: verifiedDisclosures,
+  };
+}
+
+/**
+ * Verifies an issued SD-JWT VC artifact and saves it into the encrypted local Wallet
+ * (`sorane_send_wallet_vault_v1`) plus the non-PII credential index (`sorane_send_wallet_cred_index_v1`).
+ * @param {unknown} rawArtifact
+ * @param {{ passphrase?: string }} [options]
+ */
+export async function importIssuedCredentialToWallet(rawArtifact, options = {}) {
+  const verified = await parseAndVerifyIssuedCredentialArtifact(rawArtifact);
+  const pass = String(options.passphrase || '').trim();
+
+  let cards = {};
+  let issuedCredentials = [];
+  if (hasEncryptedWallet()) {
+    const unlocked = await unlockWalletVault({ passphrase: pass || undefined });
+    cards = unlocked.cards || {};
+    issuedCredentials = Array.isArray(unlocked.issued_credentials) ? [...unlocked.issued_credentials] : [];
+  } else if (!pass) {
+    throw new Error('新しいウォレットを保護するパスフレーズを指定してください。');
+  }
+
+  const idx = issuedCredentials.findIndex((c) => c && c.id === verified.id);
+  if (idx >= 0) issuedCredentials[idx] = verified;
+  else issuedCredentials.push(verified);
+
+  const plaintext = JSON.stringify({
+    v: 1,
+    cards,
+    issued_credentials: issuedCredentials,
+  });
+  const effectivePass = pass || DEMO_SYNTHETIC_WALLET_PASSPHRASE;
+  const envelope = await wrapVaultWithPassphrase(effectivePass, plaintext);
+  const credIndex = issuedCredentials.map((c) => ({
+    id: c.id,
+    title: c.title,
+    issuer_name: c.issuer_name,
+    format: c.format,
+    vct: c.vct,
+    doctype: c.doctype,
+    expires_at: c.expires_at,
+  }));
+
+  localStorage.setItem(STORAGE_WALLET_VAULT, JSON.stringify(envelope));
+  if (!localStorage.getItem(STORAGE_WALLET_INDEX)) {
+    localStorage.setItem(STORAGE_WALLET_INDEX, JSON.stringify([]));
+  }
+  localStorage.setItem(STORAGE_WALLET_CRED_INDEX, JSON.stringify(credIndex));
+  return { credential: verified, credentialCount: credIndex.length };
 }
 
 /**

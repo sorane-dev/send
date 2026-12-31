@@ -1470,3 +1470,118 @@ dialog.modal::backdrop { background: rgba(20, 38, 74, 0.5); }
   border-color: #fdba74;
 }
 
+/* Organizer Portal Publisher (WP-B1) & VC Issuance (WP-B2) */
+.portals-section {
+  margin-top: 2rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--line);
+}
+.pill-portal {
+  background: #e0f2fe;
+  color: #075985;
+  border: 1px solid #bae6fd;
+}
+.portal-fieldset {
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+  padding: 0.85rem 1rem;
+  margin: 0;
+  background: var(--paper);
+}
+.portal-fieldset legend {
+  font-weight: 700;
+  font-size: 0.9rem;
+  padding: 0 0.35rem;
+}
+.portal-proc-item {
+  display: grid;
+  gap: 0.45rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: var(--white);
+}
+.portal-proc-check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  cursor: pointer;
+}
+.portal-faq-row {
+  display: grid;
+  gap: 0.4rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: var(--white);
+}
+.portal-faq-meta {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+.portal-faq-meta input { flex: 1; }
+.portal-result-box {
+  padding: 0.75rem 0.9rem;
+  border-radius: 0.6rem;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+  border: 1px solid #86efac;
+}
+.portal-qr-sheet {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 0.45rem;
+  padding: 1rem;
+  border: 1.5px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--white);
+}
+.portal-qr-sheet canvas {
+  width: min(100%, 15rem);
+  height: auto;
+  image-rendering: pixelated;
+}
+.detail-vc-box {
+  margin-top: 0.85rem;
+  padding: 0.8rem 0.95rem;
+  border-radius: 0.6rem;
+  border: 1px solid #bfd4fa;
+  background: var(--accent);
+  display: grid;
+  gap: 0.5rem;
+}
+.detail-vc-box.is-issued {
+  border-color: #86efac;
+  background: var(--ok-bg);
+}
+
+@media print {
+  body.printing-portal-qr #app-shell,
+  body.printing-portal-qr #modal-portal-qr .modal-head,
+  body.printing-portal-qr #modal-portal-qr .field,
+  body.printing-portal-qr #modal-portal-qr .btn-row {
+    display: none !important;
+  }
+  body.printing-portal-qr #modal-portal-qr {
+    position: static;
+    border: none;
+    box-shadow: none;
+    max-width: none;
+    width: 100%;
+    padding: 0;
+  }
+  body.printing-portal-qr .portal-qr-sheet {
+    border: 1.5pt solid #111;
+    border-radius: 0;
+    padding: 12mm;
+  }
+  body.printing-portal-qr #portal-qr-canvas {
+    width: 80mm;
+    height: 80mm;
+  }
+}
+
+
