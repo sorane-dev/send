@@ -3,73 +3,72 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
     cooldown:
       default-days: 7
+    schedule:
+      interval: weekly
     commit-message:
       prefix: "chore(ci)"
 
   - package-ecosystem: npm
     directory: /
-    schedule:
-      interval: weekly
     cooldown:
       default-days: 7
+    schedule:
+      interval: weekly
     commit-message:
       prefix: "chore(deps)"
 
   - package-ecosystem: cargo
     directory: /
-    schedule:
-      interval: weekly
     cooldown:
       default-days: 7
+    schedule:
+      interval: weekly
     commit-message:
       prefix: "chore(cargo)"
 
   - package-ecosystem: docker
     directory: /deploy/container
-    schedule:
-      interval: weekly
     cooldown:
       default-days: 7
+    schedule:
+      interval: weekly
     commit-message:
       prefix: "chore(docker)"
 
   - package-ecosystem: docker
     directory: /deploy/rust
-    schedule:
-      interval: weekly
     cooldown:
       default-days: 7
+    schedule:
+      interval: weekly
     commit-message:
       prefix: "chore(docker)"
 
   - package-ecosystem: gomod
     directory: /interop/go
-    schedule:
-      interval: weekly
     cooldown:
       default-days: 7
+    schedule:
+      interval: weekly
     commit-message:
       prefix: "chore(go)"
 
   - package-ecosystem: gradle
     directory: /sdk/android
-    schedule:
-      interval: weekly
     cooldown:
       default-days: 7
+    schedule:
+      interval: weekly
     commit-message:
       prefix: "chore(android)"
 
   - package-ecosystem: swift
     directory: /sdk/ios/SendKit
-    schedule:
-      interval: weekly
     cooldown:
       default-days: 7
+    schedule:
+      interval: weekly
     commit-message:
       prefix: "chore(ios)"
-

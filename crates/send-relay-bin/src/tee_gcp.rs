@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zeroize::Zeroize;
 
 const DEFAULT_CONFIDENTIAL_SPACE_SOCKET: &str = "/run/container_launcher/teeserver.sock";
 const DEFAULT_GCP_STS_ENDPOINT: &str = "https://sts.googleapis.com/v1/token";
@@ -258,14 +259,6 @@ impl GcpKmsTeeUnwrapConfig {
 
 /// Exchanges a Confidential Space TEE OIDC attestation token for a short-lived GCP STS token
 /// and calls Cloud KMS `:decrypt`, returning the plaintext inside a `ZeroizedSecret`.
-fn wipe_bytes(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        // SAFETY: `b` is a valid, aligned mutable reference to an initialized u8.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 pub async fn unwrap_secret_via_gcp_kms(
     attestation: &ConfidentialSpaceAttestationProvider,
     kms_cfg: &GcpKmsTeeUnwrapConfig,
@@ -346,11 +339,11 @@ pub async fn unwrap_secret_via_gcp_kms(
     drop(plaintext_b64);
     let plaintext_str = match String::from_utf8(plaintext_bytes.clone()) {
         Ok(s) => {
-            wipe_bytes(&mut plaintext_bytes);
+            plaintext_bytes.zeroize();
             s
         }
         Err(e) => {
-            wipe_bytes(&mut plaintext_bytes);
+            plaintext_bytes.zeroize();
             return Err(format!("KMS plaintext is not valid UTF-8: {e}"));
         }
     };

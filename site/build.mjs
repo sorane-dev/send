@@ -59,6 +59,16 @@ const llms = `# soraneSend
 const escape = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
+const siteCssIntegrity = 'sha384-' + createHash('sha384')
+  .update(await readFile(new URL('site/site.css', root)))
+  .digest('base64');
+const spotCssIntegrity = 'sha384-' + createHash('sha384')
+  .update(await readFile(new URL('site/spot/spot.css', root)))
+  .digest('base64');
+const spotJsIntegrity = 'sha384-' + createHash('sha384')
+  .update(await readFile(new URL('site/spot/spot.js', root)))
+  .digest('base64');
+
 function page(title, description, content, current = '/', locale = 'ja') {
   const route = (path) => locale === 'ja' && path !== '/app/' && path !== '/lab/' ? '/ja' + path : path;
   const nav = (path, label) => `<a href="${route(path)}"${current === path ? ' aria-current="page"' : ''}>${label}</a>`;
@@ -76,7 +86,7 @@ function page(title, description, content, current = '/', locale = 'ja') {
   <title>${escape(title)}</title>
   <link rel="api-catalog" href="${apiCatalogPath}">
   <link rel="icon" href="/assets/sorane-send.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/assets/site.css">
+  <link rel="stylesheet" href="/assets/site.css" integrity="${siteCssIntegrity}" crossorigin="anonymous">
 </head>
 <body>
   <a class="skip" href="#main">${ja ? '本文へ移動' : 'Skip to content'}</a>
@@ -756,8 +766,8 @@ const spotFiles = (await readdir(new URL('site/spot/', root))).filter((file) => 
 const onlineFormHtml = (await readFile(new URL('site/spot/index.html', root), 'utf8'))
   .replace('帳票に回答する | soraneSpot', 'フォームに回答する | soraneSend')
   .replace('</title>', '</title>\n  <meta name="robots" content="noindex">')
-  .replace('href="./spot.css"', 'href="/spot/spot.css"')
-  .replace('src="./spot.js"', 'src="/spot/spot.js"')
+  .replace('href="./spot.css"', `href="/spot/spot.css" integrity="${spotCssIntegrity}" crossorigin="anonymous"`)
+  .replace('src="./spot.js"', `src="/spot/spot.js" integrity="${spotJsIntegrity}" crossorigin="anonymous"`)
   .replace('class="brand" href="./"', 'class="brand" href="/app/"')
   .replace('> soraneSpot</a>', '> soraneSend</a>');
 
@@ -940,8 +950,13 @@ await Promise.all([
     'ja/legal/privacy/index.html': legalPrivacy,
     'ja/legal/abuse/index.html': legalAbuse,
     '_headers': '/*\n' +
+      '  Strict-Transport-Security: max-age=63072000; includeSubDomains; preload\n' +
+      '  Permissions-Policy: accelerometer=(), camera=(), geolocation=(), microphone=(), payment=(), usb=()\n' +
+      '  X-Frame-Options: DENY\n' +
+      '  Cross-Origin-Opener-Policy: same-origin\n' +
       '  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n' +
       `  Link: <${apiCatalogPath}>; rel="api-catalog"\n` +
+      '/.well-known/security.txt\n  Content-Type: text/plain; charset=utf-8\n  Cache-Control: public, max-age=3600\n' +
       `${apiCatalogPath}\n  Content-Type: application/linkset+json; profile="${apiCatalogProfile}"\n` +
       '/.well-known/apple-app-site-association\n  Content-Type: application/json\n' +
       `${protocolSchemaPath}\n  Content-Type: application/schema+json\n` +

@@ -11,7 +11,7 @@ import { verifyAdminAuditChain, type ComplianceTargetKind } from './compliance.j
 import { createMemoryCryptoAuditCollector } from './crypto-audit.js';
 import type { DeliveryStoredEnvelope } from './delivery-relay.js';
 import { handleGitHubAppOAuthRequest } from './github-oauth.js';
-import type { VerifiedOidcIdentity } from './oidc-provider.js';
+import { verifyAdminOidcRequest, type VerifiedOidcIdentity } from './oidc-provider.js';
 import {
   beginOidcRegistration,
   exchangeOidcRegistrationCode,
@@ -59,13 +59,25 @@ export async function handleAdminAndOidcRegistrationRoutes(
   } = ctx;
 
   if (isAdminRoute) {
-    if (!options.adminAuthToken) {
+    if (!options.adminOidc && !options.adminAuthToken) {
       return jsonResponse({ error: 'admin_compliance_not_configured' }, 503);
     }
-    const authHeader = request.headers.get('authorization') ?? '';
-    const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!provided || !constantTimeStringEq(provided, options.adminAuthToken)) {
-      return jsonResponse({ error: 'unauthorized' }, 401);
+    let verifiedAdminActor: string | null = null;
+    if (options.adminOidc) {
+      const auth = await verifyAdminOidcRequest(request, options.adminOidc, {
+        nowSec,
+        replayCache: options.adminDpopReplayCache,
+      });
+      if (!auth.ok) {
+        return jsonResponse({ error: auth.error }, auth.status);
+      }
+      verifiedAdminActor = auth.principal.actor;
+    } else {
+      const authHeader = request.headers.get('authorization') ?? '';
+      const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!provided || !options.adminAuthToken || !constantTimeStringEq(provided, options.adminAuthToken)) {
+        return jsonResponse({ error: 'unauthorized' }, 401);
+      }
     }
 
     if (
@@ -117,7 +129,8 @@ export async function handleAdminAndOidcRegistrationRoutes(
     if (!complianceStore) {
       return jsonResponse({ error: 'admin_compliance_not_configured' }, 503);
     }
-    const adminActor = (request.headers.get('x-admin-actor') ?? 'admin').trim().slice(0, 128) || 'admin';
+    const adminActor = verifiedAdminActor
+      ?? ((request.headers.get('x-admin-actor') ?? 'admin').trim().slice(0, 128) || 'admin');
 
     if (url.pathname === '/internal/admin/takedown' && request.method === 'POST') {
       const body = await readJsonObject(request, 64 * 1024).catch(() => null);

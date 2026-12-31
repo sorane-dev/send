@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: Sorane Security Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  security-checks:
+    # Refresh via sorane/scripts/pin-reusable-security-workflow.py after pushing sorane.
+    uses: sorane-dev/sorane/.github/workflows/reusable-security-checks.yml@d6172242cbe119857993127f127ffa1534b40f1e
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      tooling_ref: 'd6172242cbe119857993127f127ffa1534b40f1e'
+      iac_strict_dockerfile: true
+      cbom_path: docs/security/cbom.cdx.json
+      cbom_skip_source_drift: true
+      aibom_path: docs/security/aibom.cdx.json

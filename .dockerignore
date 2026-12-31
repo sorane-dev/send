@@ -9,3 +9,5 @@ test
 bom-out
 target
 dist
+*.pem
+*.key

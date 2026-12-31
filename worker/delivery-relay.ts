@@ -54,7 +54,9 @@ import {
   type GitProviderKind,
 } from './git-provider.js';
 import {
+  parseAdminOidcConfig,
   verifyOidcIdToken,
+  type AdminOidcConfig,
   type OidcJwks,
   type OidcProviderKind,
   type VerifiedOidcIdentity,
@@ -1269,7 +1271,11 @@ export interface DeliveryRelayOptions {
   }) => Promise<{ ok: true } | { ok: false; reason: string }>;
   /** Legal compliance store for takedown, suspension, legal hold, encrypted access audit, and abuse reports. */
   complianceStore?: DeliveryComplianceStore;
-  /** Bearer token protecting `/internal/admin/*` endpoints. */
+  /** Preferred OIDC + RFC 9449 DPoP + AAL3 verifier protecting `/internal/admin/*` (supersedes `adminAuthToken`). */
+  adminOidc?: AdminOidcConfig;
+  /** Optional replay cache for DPoP `jti` values on admin endpoints. */
+  adminDpopReplayCache?: Set<string>;
+  /** @deprecated Legacy static Bearer token protecting `/internal/admin/*` when `adminOidc` is unset. */
   adminAuthToken?: string;
   /** Symmetric secret used to AES-256-GCM seal client IP + TCP port in access audit logs. */
   accessLogEncKey?: string;
@@ -1414,6 +1420,8 @@ export function deliveryRelayOptionsFromEnv(
     | 'tenantAuthTokens'
     | 'blindAliasReadToken'
     | 'oidcAudience'
+    | 'adminOidc'
+    | 'adminDpopReplayCache'
     | 'complianceStore'
   > & { storageRecords?: StorageRecordStore } = {},
 ): DeliveryRelayOptions {
@@ -1423,7 +1431,10 @@ export function deliveryRelayOptionsFromEnv(
   const blindRaw = typeof env.DELIVERY_BLIND_READ_TOKEN === 'string' && env.DELIVERY_BLIND_READ_TOKEN.trim()
     ? env.DELIVERY_BLIND_READ_TOKEN.trim()
     : undefined;
-  const adminTokenRaw = typeof env.ADMIN_AUTH_TOKEN === 'string' && env.ADMIN_AUTH_TOKEN.trim()
+  const adminOidc = extra.adminOidc ?? parseAdminOidcConfig(
+    typeof env.ADMIN_OIDC_CONFIG === 'string' ? env.ADMIN_OIDC_CONFIG : undefined,
+  );
+  const adminTokenRaw = !adminOidc && typeof env.ADMIN_AUTH_TOKEN === 'string' && env.ADMIN_AUTH_TOKEN.trim()
     ? env.ADMIN_AUTH_TOKEN.trim()
     : undefined;
   const accessLogEncKeyRaw = typeof env.ACCESS_LOG_ENC_KEY === 'string' && env.ACCESS_LOG_ENC_KEY.trim()
@@ -1455,6 +1466,8 @@ export function deliveryRelayOptionsFromEnv(
     ...(extra.sessionStore ? { sessionStore: extra.sessionStore } : {}),
     ...(extra.tenantJwtReplayCache ? { tenantJwtReplayCache: extra.tenantJwtReplayCache } : {}),
     ...(extra.complianceStore ? { complianceStore: extra.complianceStore } : {}),
+    ...(adminOidc ? { adminOidc } : {}),
+    ...(extra.adminDpopReplayCache ? { adminDpopReplayCache: extra.adminDpopReplayCache } : {}),
     ...(adminTokenRaw ? { adminAuthToken: adminTokenRaw } : {}),
     ...(accessLogEncKeyRaw ? { accessLogEncKey: accessLogEncKeyRaw } : {}),
     ...(accessLogPublicJwk ? { accessLogPublicJwk } : {}),

@@ -8,6 +8,7 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
+# Any temporary ignore MUST include `(expires: YYYY-MM-DD)` <= 90 days from review in `reason`.
 ignore = []
 
 [licenses]
@@ -25,6 +26,8 @@ allow = [
   "CDLA-Permissive-2.0",
   "0BSD",
   "Unlicense",
+  "CC0-1.0",
+  "BSL-1.0",
   "MPL-2.0",
 ]
 exceptions = [
@@ -37,6 +40,17 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
+deny = [
+  { crate = "ibis-office-app", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
+  { crate = "ibis-office-shell", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
+  { crate = "ibis-formats", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
+  { crate = "ibis-ooxml", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
+  { crate = "ibis-pdf", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
+  { crate = "sorane-pki", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
+  { crate = "sorane-egov-filing", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
+  { crate = "sorane-egov-law", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
+  { crate = "sorane-etax", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
+]
 skip = []
 skip-tree = []
 
