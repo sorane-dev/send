@@ -17,6 +17,7 @@ import {
   compileSpotFormToCddl,
   decodeApplicationPayloadCbor,
   decodeDeterministicCbor,
+  restrictedBlocksFromSpotEnvelopes,
   type ApplicationPayloadV1,
   type CompiledProcedureCddl,
 } from './application-payload.js';
@@ -1006,10 +1007,12 @@ export async function prepareSpotResponseV2(
   const shouldEmbedPayload = options.embedApplicationPayload ?? (Boolean(form.procedure) && !options.singleQrOnly);
   let applicationPayloadPin: SpotApplicationPayloadPin | undefined;
   if (shouldEmbedPayload) {
+    const restrictedBlocks = restrictedBlocksFromSpotEnvelopes(form.fields, restrictedEnvelopes, manifest);
     const built = await applicationPayloadFromSpotFormV2(form, general, {
       submittedAt,
       submissionId: entryId,
       organizerDid: form.receiverDid,
+      ...(Object.keys(restrictedBlocks).length > 0 ? { restrictedBlocks } : {}),
     });
     applicationPayloadPin = {
       schema: APPLICATION_PAYLOAD_SCHEMA,

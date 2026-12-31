@@ -24,6 +24,7 @@ import {
   applicationPayloadFromSpotFormV2,
   compileSpotFormToCddl,
   exportApplicationPayloadToXml,
+  restrictedBlocksFromSpotEnvelopes,
   signApplicationPayloadCbor,
 } from './protocol/application-payload.js';
 import {
@@ -873,9 +874,17 @@ export function createResponsesUi(deps) {
         pinEl.textContent = `CDDL SHA-256: ${compiledCddl.cddlSha256Hex}`;
         box.append(pinEl);
 
+        const restrictedBlocks = restrictedBlocksFromSpotEnvelopes(
+          form.fields || [],
+          entry.restricted_envelopes || {},
+        );
+        const restrictedRoles = Object.keys(restrictedBlocks);
+
         const statusEl = document.createElement('p');
         statusEl.className = 'small muted';
-        statusEl.textContent = '※ restricted 項目（マイナンバー・口座情報など）は一般 dCBOR 平文 fields には含まれません。';
+        statusEl.textContent = restrictedRoles.length > 0
+          ? `※ restricted 項目は平文 fields に含まれず、ロール分離暗号ブロック（${restrictedRoles.join(', ')}）として同梱されます。`
+          : '※ restricted 項目（マイナンバー・口座情報など）は一般 dCBOR 平文 fields には含まれません。';
         box.append(statusEl);
 
         const buildPayload = () => applicationPayloadFromSpotFormV2(
@@ -885,6 +894,7 @@ export function createResponsesUi(deps) {
             submittedAt,
             submissionId: entry.entry_id,
             ...(state.identity?.did ? { organizerDid: state.identity.did } : {}),
+            ...(restrictedRoles.length > 0 ? { restrictedBlocks } : {}),
           },
         );
 

@@ -117,8 +117,8 @@ test('Group 2: validateRoleKeyIsolation enforces distinct IDs and key material a
 // Group 3: Procedure readiness & restricted-field VC leak inspection
 // ============================================================================
 
-test('Group 3: inspectProcedureReadiness checks all 4 catalog templates and catches VC leaks', async () => {
-  assert.equal(EAPP_DOMAIN_CATALOG.length, 4);
+test('Group 3: inspectProcedureReadiness checks all 5 catalog templates and catches VC leaks', async () => {
+  assert.equal(EAPP_DOMAIN_CATALOG.length, 5);
 
   for (const entry of EAPP_DOMAIN_CATALOG) {
     const md = await readFile(new URL(`../docs/templates/${entry.template_file}`, import.meta.url), 'utf8');
@@ -243,7 +243,7 @@ test('Group 5: MCP roster_eapp_catalog and roster_check_lifecycle return strictl
     assert.equal(lifeTool?.requiredScope, 'roster:read_summary');
 
     const catRes = await handleRosterToolCall('roster_eapp_catalog', {}, ctx);
-    assert.equal(catRes.structuredContent.domains.length, 4);
+    assert.equal(catRes.structuredContent.domains.length, 5);
 
     // Save synthetic HR & B2B rosters
     const hrEv = await createSignedRosterEvent({
