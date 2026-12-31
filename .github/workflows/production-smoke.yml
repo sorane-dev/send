@@ -1,7 +1,8 @@
 name: Production smoke (send.sorane.dev)
 
 on:
-  workflow_run:
+  # Read-only HTTP smoke check on main with permissions: contents: read; never checks out PR code or artifacts.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: ["Relay checks"]
     types: [completed]
     branches: [main]

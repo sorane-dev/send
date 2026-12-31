@@ -1,0 +1,6 @@
+# Reviewed, expiring OSV-Scanner exceptions (CODE-CI-02).
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0374"
+ignoreUntil = 2027-06-30
+reason = "Informational unmaintained advisory for transitive basic-toml 0.1.10 (no patched upstream release)."
