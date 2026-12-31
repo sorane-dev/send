@@ -50,6 +50,7 @@ import com.google.mlkit.genai.prompt.Generation
 import dev.sorane.send.OnlineProcedureClient
 import dev.sorane.send.OpenOnlineProcedure
 import dev.sorane.send.ProcedureQuestion
+import dev.sorane.send.WalletClaimMapping
 import dev.sorane.send.android.PasskeyPortraitStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collect
@@ -102,12 +103,19 @@ private fun debugFormTransport(): OkHttpClient {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun OnlineProcedureScreen(activity: ComponentActivity, id: String, session: ProcedureSession, onClose: () -> Unit) {
+fun OnlineProcedureScreen(
+    activity: ComponentActivity,
+    id: String,
+    session: ProcedureSession,
+    preloadedForm: OpenOnlineProcedure? = null,
+    delegatedDepartmentName: String? = null,
+    onClose: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     var attempt by remember(id) { mutableStateOf(0) }
-    var loading by remember(id) { mutableStateOf(true) }
+    var loading by remember(id) { mutableStateOf(preloadedForm == null) }
     var busy by remember(id) { mutableStateOf(false) }
-    var walletNames by remember(id) { mutableStateOf<List<String>>(emptyList()) }
+    var walletChoices by remember(id) { mutableStateOf<List<String>>(emptyList()) }
     var leave by remember(id) { mutableStateOf(false) }
     var guidanceOpen by remember(id) { mutableStateOf(false) }
     val scroll = rememberScrollState()
@@ -127,9 +135,13 @@ fun OnlineProcedureScreen(activity: ComponentActivity, id: String, session: Proc
         }
     }
 
-    LaunchedEffect(id, attempt) {
+    LaunchedEffect(id, attempt, preloadedForm) {
         if (session.id != id) session.reset(id)
-        if (session.form == null) {
+        if (preloadedForm != null) {
+            session.form = preloadedForm
+            loading = false
+            session.error = null
+        } else if (session.form == null) {
             loading = true
             session.error = null
             try {
@@ -208,14 +220,25 @@ fun OnlineProcedureScreen(activity: ComponentActivity, id: String, session: Proc
                     Text(form.title, style = MaterialTheme.typography.headlineSmall)
                     form.guidance["overview"]?.let { Text(it) }
                     form.guidance["purpose"]?.let { Text(it) }
-                    Text("主催者確認コード  ${form.organizerCode}", style = MaterialTheme.typography.titleMedium)
+                    if (delegatedDepartmentName != null) {
+                        Text(
+                            "送信先: $delegatedDepartmentName（確認コード ${form.organizerCode} / 担当課委任）",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    } else {
+                        Text("主催者確認コード  ${form.organizerCode}", style = MaterialTheme.typography.titleMedium)
+                    }
                     Text("主催者から案内されたコードと照合してください。")
                     Button(onClick = { session.confirmed = true }) { Text("回答を始める") }
                 }
                 review != null -> {
                     Text("回答を確認", style = MaterialTheme.typography.headlineSmall)
                     Text("${form.title} · 版 ${form.version}")
-                    Text("主催者確認コード  ${form.organizerCode}")
+                    if (delegatedDepartmentName != null) {
+                        Text("送信先: $delegatedDepartmentName（確認コード ${form.organizerCode} / 担当課委任）")
+                    } else {
+                        Text("主催者確認コード  ${form.organizerCode}")
+                    }
                     form.guidance["purpose"]?.let { Text(it) }
                     for ((index, field) in form.questions.withIndex()) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -263,28 +286,44 @@ fun OnlineProcedureScreen(activity: ComponentActivity, id: String, session: Proc
                     }
                     val field = form.questions[session.step]
                     val canEdit = !busy && session.phoneField == null
+                    val fromClaim = field.fromIdClaim
+                    val safeClaimKey = when {
+                        fromClaim != null && WalletClaimMapping.isSafeClaim(fromClaim) -> fromClaim
+                        field.inputHint == "name" -> "full_name"
+                        else -> null
+                    }
                     Text("質問 ${session.step + 1} / ${form.questions.size}", style = MaterialTheme.typography.labelMedium)
                     ProcedureAnswer(field, session.answers[field.id], canEdit) { value ->
                         session.answers[field.id] = value
                         session.error = null
                     }
-                    if (field.inputHint == "name") {
+                    if (safeClaimKey != null) {
                         OutlinedButton(enabled = canEdit, onClick = {
                             busy = true
                             scope.launch {
                                 try {
-                                    walletNames = PasskeyPortraitStore(activity).loadCards(activity).profiles.values
-                                        .mapNotNull { it.name?.takeIf(String::isNotBlank) }.distinct()
-                                    if (walletNames.isEmpty()) session.error = "Walletに氏名が見つかりませんでした。手入力できます。"
+                                    walletChoices = PasskeyPortraitStore(activity).loadCards(activity).profiles.values
+                                        .mapNotNull { profile ->
+                                            WalletClaimMapping.extractSafeWalletClaim(
+                                                claimKey = safeClaimKey,
+                                                name = profile.name,
+                                                dateOfBirth = profile.dateOfBirth,
+                                                address = profile.address,
+                                                sex = profile.sex,
+                                            )
+                                        }.distinct()
+                                    if (walletChoices.isEmpty()) {
+                                        session.error = "Walletに「${field.label}」が見つかりませんでした。手入力できます。"
+                                    }
                                 } catch (cancelled: CancellationException) {
                                     throw cancelled
                                 } catch (_: Exception) {
-                                    session.error = "Walletから氏名を取得できませんでした。手入力できます。"
+                                    session.error = "Walletから「${field.label}」を取得できませんでした。手入力できます。"
                                 } finally {
                                     busy = false
                                 }
                             }
-                        }) { Text("Walletから氏名を選ぶ") }
+                        }) { Text("Wallet（NFCカード）から「${field.label}」を選ぶ") }
                     }
                     if (field.inputHint == "tel") {
                         OutlinedButton(enabled = canEdit, onClick = {
@@ -307,22 +346,22 @@ fun OnlineProcedureScreen(activity: ComponentActivity, id: String, session: Proc
                                 }
                         }) { Text("端末の電話番号を選ぶ") }
                     }
-                    if (walletNames.isNotEmpty()) {
+                    if (walletChoices.isNotEmpty()) {
                         AlertDialog(
-                            onDismissRequest = { walletNames = emptyList() },
-                            title = { Text("回答欄に入れる氏名を選ぶ") },
+                            onDismissRequest = { walletChoices = emptyList() },
+                            title = { Text("回答欄に入れる「${field.label}」を選ぶ") },
                             text = {
                                 Column {
-                                    walletNames.forEach { name ->
+                                    walletChoices.forEach { candidate ->
                                         TextButton(onClick = {
-                                            session.answers[field.id] = JsonPrimitive(name)
+                                            session.answers[field.id] = JsonPrimitive(candidate)
                                             session.error = null
-                                            walletNames = emptyList()
-                                        }) { Text(name) }
+                                            walletChoices = emptyList()
+                                        }) { Text(candidate) }
                                     }
                                 }
                             },
-                            confirmButton = { TextButton(onClick = { walletNames = emptyList() }) { Text("キャンセル") } },
+                            confirmButton = { TextButton(onClick = { walletChoices = emptyList() }) { Text("キャンセル") } },
                         )
                     }
                 }

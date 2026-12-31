@@ -11,28 +11,48 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.sorane.send.onlineProcedureId
+import dev.sorane.send.procedurePortalLink
 
 class MainActivity : ComponentActivity() {
     private var formId by mutableStateOf<String?>(null)
+    private var portalUrl by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        formId = if (savedInstanceState != null) savedInstanceState.getString("formId") else formFrom(intent)
+        if (savedInstanceState != null) {
+            formId = savedInstanceState.getString("formId")
+            portalUrl = savedInstanceState.getString("portalUrl")
+        } else {
+            handleIncomingIntent(intent)
+        }
         enableEdgeToEdge()
         setContent {
             SoraneTheme {
+                val activePortalLink = portalUrl?.let(::procedurePortalLink)
                 val id = formId
                 val session: ProcedureSession = viewModel()
-                if (id != null) {
-                    key(id) {
-                        OnlineProcedureScreen(this@MainActivity, id, session) {
-                            session.reset(null)
-                            formId = null
+                val portalSession: PortalSession = viewModel()
+                when {
+                    activePortalLink != null -> {
+                        key(portalUrl) {
+                            ProcedurePortalScreen(this@MainActivity, activePortalLink, portalSession) {
+                                portalSession.reset(null)
+                                portalUrl = null
+                            }
                         }
                     }
-                } else {
-                    val vm: SendViewModel = viewModel()
-                    SendAppScreen(vm, this@MainActivity) { formId = it }
+                    id != null -> {
+                        key(id) {
+                            OnlineProcedureScreen(this@MainActivity, id, session) {
+                                session.reset(null)
+                                formId = null
+                            }
+                        }
+                    }
+                    else -> {
+                        val vm: SendViewModel = viewModel()
+                        SendAppScreen(vm, this@MainActivity) { formId = it }
+                    }
                 }
             }
         }
@@ -40,14 +60,25 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        formFrom(intent)?.let { formId = it }
+        handleIncomingIntent(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("formId", formId)
+        outState.putString("portalUrl", portalUrl)
         super.onSaveInstanceState(outState)
     }
 
-    private fun formFrom(intent: Intent): String? =
-        intent.takeIf { it.action == Intent.ACTION_VIEW }?.dataString?.let(::onlineProcedureId)
+    private fun handleIncomingIntent(intent: Intent) {
+        val data = intent.takeIf { it.action == Intent.ACTION_VIEW }?.dataString ?: return
+        if (procedurePortalLink(data) != null) {
+            portalUrl = data
+            formId = null
+            return
+        }
+        onlineProcedureId(data)?.let {
+            formId = it
+            portalUrl = null
+        }
+    }
 }

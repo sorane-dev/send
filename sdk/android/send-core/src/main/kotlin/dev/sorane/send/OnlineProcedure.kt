@@ -39,6 +39,7 @@ data class ProcedureQuestion(
     val help: String?,
     val inputHint: String?,
     val options: List<String>,
+    val fromIdClaim: String? = null,
 ) {
     fun validate(value: JsonElement?): JsonElement? {
         val answer = when (type) {
@@ -88,23 +89,42 @@ class OpenOnlineProcedure internal constructor(
     }
 }
 
-class OnlineProcedureClient(httpClient: OkHttpClient = OkHttpClient()) {
+class OnlineProcedureClient(
+    httpClient: OkHttpClient = OkHttpClient(),
+    private val relayBase: String = relay,
+) {
+    private val baseUrl = relayBase.trimEnd('/')
     private val http = httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
-    private val sendClient = SendClient(relay, http)
+    private val sendClient = SendClient(baseUrl, http)
 
-    suspend fun open(id: String): OpenOnlineProcedure = withContext(Dispatchers.IO) {
+    suspend fun open(id: String): OpenOnlineProcedure = open(id, expectedOwnerHash = null)
+
+    suspend fun open(id: String, expectedOwnerHash: String?): OpenOnlineProcedure = withContext(Dispatchers.IO) {
         require(onlineProcedureId("https://$sendHost/app/form/#$id") == id)
         val link = decode(id)
         val owner = link.copyOfRange(0, 32).toHex()
-        val record = requestJson(Request.Builder().url("$relay/forms/$id").build(), 70 * 1024)
+        require(expectedOwnerHash == null || owner == expectedOwnerHash) {
+            "フォーム発行者がポータルで委任された担当課と一致しません。"
+        }
+        val record = requestJson(Request.Builder().url("$baseUrl/forms/$id").build(), 70 * 1024)
         val did = record.string("did")
         val token = record.string("token")
         require(token.length <= 64 * 1024 && token.toByteArray().sha256().contentEquals(link.copyOfRange(32, 64)))
         require(SendIdentity.keyHashFromDid(did) == owner)
+        parseVerifiedForm(token, did, owner)
+    }
+
+    suspend fun openInline(token: String, expectedDid: String): OpenOnlineProcedure = withContext(Dispatchers.IO) {
+        require(token.length <= 64 * 1024)
+        val owner = SendIdentity.keyHashFromDid(expectedDid)
+        parseVerifiedForm(token, expectedDid, owner)
+    }
+
+    private suspend fun parseVerifiedForm(token: String, did: String, owner: String): OpenOnlineProcedure {
         val payload = verifyProcedureForm(token, did)
         val form = Json.parseToJsonElement(payload).jsonObject
         require(form.string("schema") == "sorane.spot.form.v2" &&
-            form.string("receiverDid") == did && form.string("relay") == relay)
+            form.string("receiverDid") == did && form.string("relay") == baseUrl)
         val expiry = form["expiresAt"]?.jsonPrimitive?.long
         require(expiry == null || Instant.now().epochSecond <= expiry) { "このフォームの有効期限が切れています。" }
         val fields = form.getValue("fields").jsonArray
@@ -116,11 +136,16 @@ class OnlineProcedureClient(httpClient: OkHttpClient = OkHttpClient()) {
                 f["sensitivity"]?.jsonPrimitive?.content != "restricted") {
                 "このフォームの回答項目はアプリ版でまだ利用できません。"
             }
-            ProcedureQuestion(f.string("id"), f.string("label"), type,
-                f["required"]?.jsonPrimitive?.booleanOrNull == true,
-                f["input_help"]?.jsonPrimitive?.content,
-                f["input_hint"]?.jsonPrimitive?.content?.takeIf { type == "text" },
-                f["options"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty())
+            ProcedureQuestion(
+                id = f.string("id"),
+                label = f.string("label"),
+                type = type,
+                required = f["required"]?.jsonPrimitive?.booleanOrNull == true,
+                help = f["input_help"]?.jsonPrimitive?.content,
+                inputHint = f["input_hint"]?.jsonPrimitive?.content?.takeIf { type == "text" },
+                options = f["options"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty(),
+                fromIdClaim = f["from_id_claim"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
+            )
         }
         require(questions.map { it.id }.distinct().size == questions.size)
         val procedure = form.getValue("procedure").jsonObject
@@ -128,9 +153,9 @@ class OnlineProcedureClient(httpClient: OkHttpClient = OkHttpClient()) {
         val manifest = sendClient.getManifestJson(owner)
         val manifestJson = Json.parseToJsonElement(manifest).jsonObject
         val route = manifestJson.getValue("relays").jsonArray.single().jsonObject
-        require(manifestJson.string("subject_did") == did && route.string("url") == relay &&
+        require(manifestJson.string("subject_did") == did && route.string("url") == baseUrl &&
             route.string("provider") in setOf("cloudflare", "custom"))
-        OpenOnlineProcedure(
+        return OpenOnlineProcedure(
             title = form.string("title"),
             version = procedure.string("version"),
             organizerCode = "${owner.take(8)}-${owner.substring(8, 16)}".uppercase(),
@@ -158,7 +183,7 @@ class OnlineProcedureClient(httpClient: OkHttpClient = OkHttpClient()) {
         }
 
     suspend fun submit(form: OpenOnlineProcedure, sealed: SealedEnvelope) = withContext(Dispatchers.IO) {
-        val request = Request.Builder().url("$relay/submit")
+        val request = Request.Builder().url("$baseUrl/submit")
             .header("x-delivery-recipient-bucket", form.owner)
             .post(sealed.coseBytes.toRequestBody("application/cose".toMediaType()))
             .build()
