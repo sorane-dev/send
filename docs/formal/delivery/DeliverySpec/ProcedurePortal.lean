@@ -116,9 +116,8 @@ theorem undelegated_form_requires_organizer_did (portal : VerifiedPortal)
   split at hok
   · contradiction
   · rename_i hnotgt
-    rw [hnone] at hok
-    simp only [beq_iff_eq] at hok
-    exact ⟨hok, by omega⟩
+    simp only [hnone, beq_iff_eq] at hok
+    exact ⟨hok, Nat.not_lt.mp hnotgt⟩
 
 /-- Theorem 4: Delegated procedures strictly require a declared, non-expired department delegation
     that explicitly authorizes `proc.procedureId` and matches `dep.departmentDid`. -/
@@ -134,14 +133,13 @@ theorem delegated_form_requires_authorized_department_and_scope (portal : Verifi
   unfold canResolveProcedureForm at hok
   split at hok
   · contradiction
-  · rw [hsome] at hok
+  · simp only [hsome] at hok
     cases hfind : findDelegation portal.delegations depId with
     | none =>
-      rw [hfind] at hok
+      simp only [hfind] at hok
       contradiction
     | some dep =>
-      rw [hfind] at hok
-      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hok
+      simp only [hfind, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hok
       exact ⟨dep, rfl, hok.1.1, hok.1.2, hok.2⟩
 
 /-- Theorem 5: An expired department delegation is rejected fail-closed. -/
@@ -155,9 +153,8 @@ theorem expired_department_delegation_rejected (portal : VerifiedPortal)
   unfold canResolveProcedureForm
   split
   · rfl
-  · rw [hsome, hfind]
-    have hnotle : ¬ (now ≤ dep.expiresAt) := Nat.not_le.mpr hexp
-    simp [hnotle]
+  · have hnotle : ¬ (now ≤ dep.expiresAt) := Nat.not_le.mpr hexp
+    simp [hsome, hfind, hnotle]
 
 /-- Theorem 6: Cross-department form substitution (a different department DID) is rejected fail-closed. -/
 theorem cross_department_form_substitution_rejected (portal : VerifiedPortal)
@@ -170,9 +167,8 @@ theorem cross_department_form_substitution_rejected (portal : VerifiedPortal)
   unfold canResolveProcedureForm
   split
   · rfl
-  · rw [hsome, hfind]
-    have hbeq : (otherDid == dep.departmentDid) = false := beq_false_of_ne hne
-    simp [hbeq]
+  · have hbeq : (otherDid == dep.departmentDid) = false := beq_false_of_ne hne
+    simp [hsome, hfind, hbeq]
 
 -- ============================================================================
 -- 3. Digest Pinning (Portal / FAQ Pack / dCBOR CDDL Schema)
