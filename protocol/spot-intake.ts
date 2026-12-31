@@ -11,6 +11,15 @@ import {
   type DeliveryPrivateJwk, type DeliverySigningPrivateJwk, type DeliverySigningPublicJwk,
   type EndpointManifest, type OpenedDeliveryEnvelope, type RelayEndpoint,
 } from './delivery-envelope.js';
+import {
+  APPLICATION_PAYLOAD_SCHEMA,
+  applicationPayloadFromSpotFormV2,
+  compileSpotFormToCddl,
+  decodeApplicationPayloadCbor,
+  decodeDeterministicCbor,
+  type ApplicationPayloadV1,
+  type CompiledProcedureCddl,
+} from './application-payload.js';
 import { assessAttachmentSafety, type FileSafetyAssessment } from './file-safety.js';
 import { isProcedureFieldHelp, validateProcedureGuidance, type ProcedureGuidance, type ProcedureInputHint } from './procedure-guidance.js';
 import type { Oid4vpResponsePayload } from './oid4vp-mdoc.js';
@@ -386,6 +395,15 @@ export interface OpenSpotFormV2 {
   manifest: EndpointManifest;
 }
 
+export interface SpotApplicationPayloadPin {
+  schema: typeof APPLICATION_PAYLOAD_SCHEMA;
+  schema_uri: string;
+  schema_version: string;
+  cddl_sha256: string;
+  payload_sha256: string;
+  cbor_b64u?: string;
+}
+
 export interface SpotResponseV2Options {
   correctionRequestId?: string;
   replyTarget?: ReplyTarget;
@@ -394,6 +412,8 @@ export interface SpotResponseV2Options {
   vcAttestedFields?: string[];
   oid4vpPresentation?: Oid4vpResponsePayload;
   singleQrOnly?: boolean;
+  /** Embed canonical dCBOR + CDDL digest pin (defaults to true when form.procedure is present and !singleQrOnly). */
+  embedApplicationPayload?: boolean;
 }
 
 export interface SpotRosterRowV2 {
@@ -406,6 +426,7 @@ export interface SpotRosterRowV2 {
   householdId?: string;
   proxyBy?: ProxyRegistrationMeta;
   oid4vpPresentation?: Oid4vpResponsePayload;
+  applicationPayload?: SpotApplicationPayloadPin;
   trustLevel: RosterTrustLevel;
   vcAttestedFields: string[];
   submittedAt: number;
@@ -981,29 +1002,66 @@ export async function prepareSpotResponseV2(
     });
   }
 
-  const sealed = await sealDeliveryEnvelope({
+  const submittedAt = Math.floor(Date.now() / 1000);
+  const shouldEmbedPayload = options.embedApplicationPayload ?? (Boolean(form.procedure) && !options.singleQrOnly);
+  let applicationPayloadPin: SpotApplicationPayloadPin | undefined;
+  if (shouldEmbedPayload) {
+    const built = await applicationPayloadFromSpotFormV2(form, general, {
+      submittedAt,
+      submissionId: entryId,
+      organizerDid: form.receiverDid,
+    });
+    applicationPayloadPin = {
+      schema: APPLICATION_PAYLOAD_SCHEMA,
+      schema_uri: built.compiledCddl.schemaUri,
+      schema_version: built.compiledCddl.schemaVersion,
+      cddl_sha256: built.compiledCddl.cddlSha256Hex,
+      payload_sha256: built.payloadSha256Hex,
+      ...(built.cborBytes.byteLength <= 256 * 1024 ? { cbor_b64u: base64UrlEncode(built.cborBytes) } : {}),
+    };
+  }
+
+  const basePayload = {
+    form_sha256: formSha256,
+    roster_id: form.rosterId,
+    entry_id: entryId,
+    ...(options.correctionRequestId ? { correction_request_id: options.correctionRequestId } : {}),
+    submitted_at: submittedAt,
+    general_values: general,
+    restricted_envelopes: restrictedEnvelopes,
+    ...(options.replyTarget ? { reply_target: options.replyTarget } : {}),
+    ...(options.householdId ? { household_id: options.householdId } : {}),
+    ...(options.proxyBy ? { proxy_by: options.proxyBy } : {}),
+    ...(oid4vpPresentation ? { oid4vp_presentation: oid4vpPresentation } : {}),
+    ...(options.vcAttestedFields?.length ? { vc_attested_fields: [...new Set(options.vcAttestedFields)] } : {}),
+  };
+
+  let sealed = await sealDeliveryEnvelope({
     senderPrivateJwk: sender.privateJwk,
     senderPublicJwk: sender.publicJwk,
     recipientManifest: manifest,
     docId: entryId,
     contentType: SPOT_RESPONSE_CONTENT_TYPE_V2,
-    payload: {
-      form_sha256: formSha256,
-      roster_id: form.rosterId,
-      entry_id: entryId,
-      ...(options.correctionRequestId ? { correction_request_id: options.correctionRequestId } : {}),
-      submitted_at: Math.floor(Date.now() / 1000),
-      general_values: general,
-      restricted_envelopes: restrictedEnvelopes,
-      ...(options.replyTarget ? { reply_target: options.replyTarget } : {}),
-      ...(options.householdId ? { household_id: options.householdId } : {}),
-      ...(options.proxyBy ? { proxy_by: options.proxyBy } : {}),
-      ...(oid4vpPresentation ? { oid4vp_presentation: oid4vpPresentation } : {}),
-      ...(options.vcAttestedFields?.length ? { vc_attested_fields: [...new Set(options.vcAttestedFields)] } : {}),
-    },
+    payload: applicationPayloadPin
+      ? { ...basePayload, application_payload_cbor: applicationPayloadPin }
+      : basePayload,
   });
 
-  const fitsSingleQr = canEncodeSpotResponseQr(sealed.envelope);
+  let fitsSingleQr = canEncodeSpotResponseQr(sealed.envelope);
+  if (applicationPayloadPin && options.embedApplicationPayload !== true && !fitsSingleQr) {
+    const compact = await sealDeliveryEnvelope({
+      senderPrivateJwk: sender.privateJwk,
+      senderPublicJwk: sender.publicJwk,
+      recipientManifest: manifest,
+      docId: entryId,
+      contentType: SPOT_RESPONSE_CONTENT_TYPE_V2,
+      payload: basePayload,
+    });
+    if (canEncodeSpotResponseQr(compact.envelope)) {
+      sealed = compact;
+      fitsSingleQr = true;
+    }
+  }
   if (options.singleQrOnly && !fitsSingleQr) {
     throw new Error('Spot v2 response exceeds single-QR capacity');
   }
@@ -1068,6 +1126,35 @@ export function readSpotRosterRowV2(
     }
   }
 
+  let applicationPayload: SpotApplicationPayloadPin | undefined;
+  if (payload.application_payload_cbor !== undefined) {
+    const pinRaw = object(payload.application_payload_cbor);
+    if (pinRaw.schema !== APPLICATION_PAYLOAD_SCHEMA
+      || typeof pinRaw.schema_uri !== 'string' || !pinRaw.schema_uri
+      || typeof pinRaw.schema_version !== 'string' || !pinRaw.schema_version
+      || typeof pinRaw.cddl_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(pinRaw.cddl_sha256)
+      || typeof pinRaw.payload_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(pinRaw.payload_sha256)) {
+      throw new Error('Invalid application_payload_cbor pin in Spot v2 response');
+    }
+    let cborB64u: string | undefined;
+    if (pinRaw.cbor_b64u !== undefined) {
+      if (typeof pinRaw.cbor_b64u !== 'string' || !/^[A-Za-z0-9_-]+$/.test(pinRaw.cbor_b64u)) {
+        throw new Error('Invalid application_payload_cbor.cbor_b64u encoding');
+      }
+      // Fail-closed: reject non-canonical/corrupted dCBOR synchronously upon collection
+      decodeDeterministicCbor(base64UrlDecode(pinRaw.cbor_b64u));
+      cborB64u = pinRaw.cbor_b64u;
+    }
+    applicationPayload = {
+      schema: APPLICATION_PAYLOAD_SCHEMA,
+      schema_uri: pinRaw.schema_uri,
+      schema_version: pinRaw.schema_version,
+      cddl_sha256: pinRaw.cddl_sha256,
+      payload_sha256: pinRaw.payload_sha256,
+      ...(cborB64u ? { cbor_b64u: cborB64u } : {}),
+    };
+  }
+
   return {
     envelopeId: opened.envelopeId,
     entryId: payload.entry_id,
@@ -1078,11 +1165,50 @@ export function readSpotRosterRowV2(
     householdId: typeof payload.household_id === 'string' ? payload.household_id : undefined,
     proxyBy: payload.proxy_by as ProxyRegistrationMeta | undefined,
     ...(oid4vpPresentation ? { oid4vpPresentation } : {}),
+    ...(applicationPayload ? { applicationPayload } : {}),
     // The envelope authenticates its sender. Applicant-provided field hints are not VC proof.
     trustLevel: 'self_asserted',
     vcAttestedFields: [],
     submittedAt,
   };
+}
+
+/**
+ * Verifies a collected Spot v2 row's embedded dCBOR payload against the form's
+ * deterministically compiled RFC 8610 CDDL schema digest and SHA-256 payload digest.
+ */
+export async function verifySpotRowApplicationPayload(
+  form: SpotFormV2,
+  row: SpotRosterRowV2,
+): Promise<{
+  payload: ApplicationPayloadV1;
+  compiledCddl: CompiledProcedureCddl;
+  cborBytes: Uint8Array;
+}> {
+  const pin = row.applicationPayload;
+  if (!pin) {
+    throw new Error('Spot v2 row does not contain an embedded application_payload_cbor pin');
+  }
+  const compiledCddl = await compileSpotFormToCddl(form);
+  if (pin.cddl_sha256 !== compiledCddl.cddlSha256Hex) {
+    throw new Error('Spot v2 application payload cddl_sha256 does not match compiled form CDDL digest');
+  }
+  if (pin.schema_uri !== compiledCddl.schemaUri || pin.schema_version !== compiledCddl.schemaVersion) {
+    throw new Error('Spot v2 application payload schema URI or version mismatch');
+  }
+  if (!pin.cbor_b64u) {
+    throw new Error('Spot v2 application payload pin omits inline cbor_b64u bytes');
+  }
+  const cborBytes = base64UrlDecode(pin.cbor_b64u);
+  const actualSha = await sha256Hex(cborBytes);
+  if (actualSha !== pin.payload_sha256) {
+    throw new Error('Spot v2 application payload SHA-256 mismatch');
+  }
+  const payload = await decodeApplicationPayloadCbor(cborBytes, {
+    expectedSchemaUri: compiledCddl.schemaUri,
+    expectedCddlSha256: compiledCddl.cddlSha256,
+  });
+  return { payload, compiledCddl, cborBytes };
 }
 
 export async function collectSpotRosterV2(

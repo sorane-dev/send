@@ -21,11 +21,18 @@ import {
   summarizeRoster,
 } from './protocol/roster.js';
 import {
+  applicationPayloadFromSpotFormV2,
+  compileSpotFormToCddl,
+  exportApplicationPayloadToXml,
+  signApplicationPayloadCbor,
+} from './protocol/application-payload.js';
+import {
   createLocalWebCryptoSdJwtSigner,
   issueSdJwtFromRosterEntry,
 } from './protocol/sdjwt-issuer.js';
 import { drawQrCode } from '../spot/qr.js';
 import {
+  downloadBlobFile,
   entryPrimaryName,
   formatValueForSummary,
   getStatusOptions,
@@ -65,6 +72,7 @@ export function createResponsesUi(deps) {
 
   let selectedPassPrintSize = 'a4';
   let correctionEntryId = null;
+  let detailCddlSeq = 0;
 
   // ============================================================================
   // Responses Table, KPIs, Duplicate Merge, Supply Check-in, HQ Report
@@ -817,6 +825,149 @@ export function createResponsesUi(deps) {
     box.append(issueBtn);
   }
 
+  function buildCddlFormDescriptor(rec) {
+    if (rec.procedure?.form?.fields) return rec.procedure.form;
+    return {
+      id: rec.roster.roster_id,
+      rosterId: rec.roster.roster_id,
+      title: rec.roster.title,
+      fields: rec.roster.fields || [],
+      ...(rec.procedure?.template
+        ? { procedure: { id: rec.procedure.template.id, version: rec.procedure.template.version } }
+        : {}),
+    };
+  }
+
+  function renderDetailCddlBox(rec, entry) {
+    const box = $('detail-cddl-box');
+    if (!box) return;
+    const seq = ++detailCddlSeq;
+    box.replaceChildren();
+    box.className = 'detail-cddl-box hidden';
+
+    const form = buildCddlFormDescriptor(rec);
+    const baseName = `${(form.procedure?.id || rec.roster.roster_id || 'application').replace(/[^A-Za-z0-9._-]/g, '_')}-${String(entry.entry_id || 'entry').slice(-8).replace(/[^A-Za-z0-9._-]/g, '_')}`;
+
+    const createdMs = Date.parse(entry.created_at);
+    const submittedAt = Number.isFinite(createdMs) ? Math.floor(createdMs / 1000) : Math.floor(Date.now() / 1000);
+
+    (async () => {
+      try {
+        const compiledCddl = await compileSpotFormToCddl(form);
+        if (seq !== detailCddlSeq) return;
+
+        box.className = 'detail-cddl-box';
+        const heading = document.createElement('strong');
+        heading.textContent = '📦 決定論的 CBOR（dCBOR）・CDDL・XML 出力';
+        box.append(heading);
+
+        const uriEl = document.createElement('p');
+        uriEl.className = 'small muted detail-cddl-pin';
+        uriEl.textContent = `Schema URI: ${compiledCddl.schemaUri}`;
+        box.append(uriEl);
+
+        const pinEl = document.createElement('p');
+        pinEl.id = 'detail-cddl-sha256';
+        pinEl.className = 'small detail-cddl-pin';
+        pinEl.dataset.cddlSha256 = compiledCddl.cddlSha256Hex;
+        pinEl.textContent = `CDDL SHA-256: ${compiledCddl.cddlSha256Hex}`;
+        box.append(pinEl);
+
+        const statusEl = document.createElement('p');
+        statusEl.className = 'small muted';
+        statusEl.textContent = '※ restricted 項目（マイナンバー・口座情報など）は一般 dCBOR 平文 fields には含まれません。';
+        box.append(statusEl);
+
+        const buildPayload = () => applicationPayloadFromSpotFormV2(
+          form,
+          entry.general_values || {},
+          {
+            submittedAt,
+            submissionId: entry.entry_id,
+            ...(state.identity?.did ? { organizerDid: state.identity.did } : {}),
+          },
+        );
+
+        const actions = document.createElement('div');
+        actions.className = 'btn-row';
+
+        const cborBtn = document.createElement('button');
+        cborBtn.type = 'button';
+        cborBtn.id = 'btn-detail-download-cbor';
+        cborBtn.className = 'btn small-btn';
+        cborBtn.textContent = '⬇ dCBOR (.cbor)';
+        cborBtn.addEventListener('click', async () => {
+          try {
+            const built = await buildPayload();
+            downloadBlobFile(`${baseName}.cbor`, new Blob([new Uint8Array(built.cborBytes)], { type: 'application/cbor' }));
+            toast('決定論的 CBOR（.cbor）を保存しました', 'ok');
+          } catch (err) {
+            toast(err?.message || 'dCBOR 出力に失敗しました', 'err');
+          }
+        });
+
+        const coseBtn = document.createElement('button');
+        coseBtn.type = 'button';
+        coseBtn.id = 'btn-detail-download-cose';
+        coseBtn.className = 'btn small-btn';
+        coseBtn.textContent = '⬇ 署名付き dCBOR (.cose)';
+        coseBtn.addEventListener('click', async () => {
+          try {
+            if (!state.identity?.signing?.privateJwk) {
+              throw new Error('署名鍵が見つかりません。主催者アカウントを作成してください。');
+            }
+            const built = await buildPayload();
+            const signed = await signApplicationPayloadCbor(
+              built.payload,
+              state.identity.signing.privateJwk,
+              { kid: state.identity.did },
+            );
+            downloadBlobFile(`${baseName}.cose`, new Blob([new Uint8Array(signed.coseSign1)], { type: 'application/cose' }));
+            toast('署名付き dCBOR（COSE_Sign1）を保存しました', 'ok');
+          } catch (err) {
+            toast(err?.message || '署名付き dCBOR 出力に失敗しました', 'err');
+          }
+        });
+
+        const cddlBtn = document.createElement('button');
+        cddlBtn.type = 'button';
+        cddlBtn.id = 'btn-detail-download-cddl';
+        cddlBtn.className = 'btn small-btn';
+        cddlBtn.textContent = '⬇ CDDL (.cddl)';
+        cddlBtn.addEventListener('click', () => {
+          downloadText(`${baseName}.cddl`, compiledCddl.cddl, 'text/plain;charset=utf-8');
+          toast('CDDL スキーマ（.cddl）を保存しました', 'ok');
+        });
+
+        const xmlBtn = document.createElement('button');
+        xmlBtn.type = 'button';
+        xmlBtn.id = 'btn-detail-download-xml';
+        xmlBtn.className = 'btn small-btn';
+        xmlBtn.textContent = '⬇ 互換 XML (.xml)';
+        xmlBtn.addEventListener('click', async () => {
+          try {
+            const built = await buildPayload();
+            const xml = exportApplicationPayloadToXml(built.payload);
+            downloadText(`${baseName}.xml`, xml, 'application/xml;charset=utf-8');
+            toast('互換 XML（.xml）を保存しました', 'ok');
+          } catch (err) {
+            toast(err?.message || '互換 XML 出力に失敗しました', 'err');
+          }
+        });
+
+        actions.append(cborBtn, coseBtn, cddlBtn, xmlBtn);
+        box.append(actions);
+      } catch (err) {
+        if (seq !== detailCddlSeq) return;
+        box.className = 'detail-cddl-box';
+        const msg = document.createElement('p');
+        msg.className = 'small muted';
+        msg.textContent = `dCBOR / CDDL 出力を準備できませんでした: ${err?.message || err}`;
+        box.append(msg);
+      }
+    })();
+  }
+
   function openEntryDetail(rec, entry, reviewsArg = null) {
     revokeDetailBlobUrls();
     const entries = materializeRosterEntries(rec.roster, rec.events || []);
@@ -945,6 +1096,7 @@ export function createResponsesUi(deps) {
     }
 
     renderDetailVcBox(rec, entry, entries);
+    renderDetailCddlBox(rec, entry);
 
     const checkins = entry.checkins || [];
     $('detail-checkins').textContent = checkins.length
