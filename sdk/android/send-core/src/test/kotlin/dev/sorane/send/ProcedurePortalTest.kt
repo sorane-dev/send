@@ -39,16 +39,19 @@ class ProcedurePortalTest {
             externalAad = ByteArray(0),
             payload = payloadBytes,
         )
-        val jwk = kotlinx.serialization.json.Json.parseToJsonElement(identity.exportJson())
-            .let { (it as kotlinx.serialization.json.JsonObject)["signing"] as kotlinx.serialization.json.JsonObject }["private_jwk"]
+        val root = kotlinx.serialization.json.Json.parseToJsonElement(identity.exportJson())
             as kotlinx.serialization.json.JsonObject
-        val sigBytes = signEs256FromJwk(jwk, tbs.sigStructure)
+        val signing = root.getValue("signing") as kotlinx.serialization.json.JsonObject
+        val secretArr = signing.getValue("secret_bytes") as JsonArray
+        val secretBytes = ByteArray(secretArr.size) { i ->
+            (secretArr[i] as JsonPrimitive).content.toInt().toByte()
+        }
+        val sigBytes = signEs256FromSecret(secretBytes, tbs.sigStructure)
         val cose = assembleCoseSign1(tbs.protectedBytes, payloadBytes, sigBytes)
         return "$prefix${b64u(cose)}"
     }
 
-    private fun signEs256FromJwk(jwk: kotlinx.serialization.json.JsonObject, message: ByteArray): ByteArray {
-        val dBytes = Base64.getUrlDecoder().decode((jwk["d"] as JsonPrimitive).content)
+    private fun signEs256FromSecret(dBytes: ByteArray, message: ByteArray): ByteArray {
         val ecParams = java.security.AlgorithmParameters.getInstance("EC").apply {
             init(java.security.spec.ECGenParameterSpec("secp256r1"))
         }.getParameterSpec(java.security.spec.ECParameterSpec::class.java)
@@ -72,9 +75,12 @@ class ProcedurePortalTest {
         require(der[idx++] == 0x02.toByte())
         val sLen = der[idx++].toInt() and 0xff
         val s = der.copyOfRange(idx, idx + sLen)
+        val n = java.math.BigInteger("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16)
+        val sInt = java.math.BigInteger(1, s)
+        val sLow = (if (sInt > n.shiftRight(1)) n.subtract(sInt) else sInt).toByteArray()
         val out = ByteArray(size * 2)
         val rTrim = if (r.size > size) r.copyOfRange(r.size - size, r.size) else r
-        val sTrim = if (s.size > size) s.copyOfRange(s.size - size, s.size) else s
+        val sTrim = if (sLow.size > size) sLow.copyOfRange(sLow.size - size, sLow.size) else sLow
         rTrim.copyInto(out, size - rTrim.size)
         sTrim.copyInto(out, size * 2 - sTrim.size)
         return out
