@@ -13,13 +13,16 @@ a42df87b534f6f1f236cfe99108cfe4ea8899cc1:crates/send-relay-bin/src/router/tests.
 db1a082c6009fd0c88bf6c5f06f98acc0b004717:test/fixtures/organization-well-known.json:generic-api-key:4
 10d13c4acbf16ef004c94ee952dd1839f05cffe4:test/fixtures/acvp-pqc-vectors.json:generic-api-key:9
 10d13c4acbf16ef004c94ee952dd1839f05cffe4:test/fixtures/acvp-pqc-vectors.json:generic-api-key:16
-0ee5beb292752bcc7b09b6f0438212f3b6f3002d:crates/send-relay-bin/src/tee_gcp.rs:generic-api-key:387
-0ee5beb292752bcc7b09b6f0438212f3b6f3002d:crates/send-relay-bin/src/router/tests.rs:generic-api-key:702
-0ee5beb292752bcc7b09b6f0438212f3b6f3002d:crates/send-relay-bin/src/router/tests.rs:generic-api-key:6181
-0ee5beb292752bcc7b09b6f0438212f3b6f3002d:crates/send-relay-bin/src/router/tests.rs:generic-api-key:6666
-0ee5beb292752bcc7b09b6f0438212f3b6f3002d:test/vc-verifier.test.mjs:generic-api-key:246
-0ee5beb292752bcc7b09b6f0438212f3b6f3002d:test/vc-verifier.test.mjs:generic-api-key:886
+0e2abb40e3b441d471b91d91305584f026b05700:crates/send-relay-bin/src/router_tests.rs:generic-api-key:699
+0e2abb40e3b441d471b91d91305584f026b05700:crates/send-relay-bin/src/router_tests.rs:generic-api-key:6171
+0e2abb40e3b441d471b91d91305584f026b05700:crates/send-relay-bin/src/router_tests.rs:generic-api-key:6656
+1119657fbe753b3122d5ca59c03e85433aed0eb1:crates/send-relay-bin/src/router.rs:generic-api-key:1847
+325a4e2645c97b71eb35297e66c4383195cd90a8:crates/send-relay-bin/src/router.rs:generic-api-key:10376
+325a4e2645c97b71eb35297e66c4383195cd90a8:crates/send-relay-bin/src/router.rs:generic-api-key:10861
+325a4e2645c97b71eb35297e66c4383195cd90a8:test/vc-verifier.test.mjs:generic-api-key:246
+325a4e2645c97b71eb35297e66c4383195cd90a8:test/vc-verifier.test.mjs:generic-api-key:886
+fb1bc6693b98968cb272fb58e271bc1e2735e964:crates/send-relay-bin/src/tee_gcp.rs:generic-api-key:344
 
 # Client-side browser localStorage key names (constants, not credentials).
-0ee5beb292752bcc7b09b6f0438212f3b6f3002d:protocol/alias-vault.ts:generic-api-key:52
-0ee5beb292752bcc7b09b6f0438212f3b6f3002d:protocol/delivery-client.ts:generic-api-key:2295
+441452822764cafa88bc3b165dc1a07f12f62fcf:protocol/alias-vault.ts:generic-api-key:52
+441452822764cafa88bc3b165dc1a07f12f62fcf:protocol/delivery-client.ts:generic-api-key:1007
