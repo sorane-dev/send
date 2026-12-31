@@ -12,20 +12,25 @@
 //   such as Child Allowance (児童手当) applications and attachments.
 // - COSE_Sign1 signing & verification with schema/CDDL digest binding in External AAD.
 
-import { base64UrlDecode, concatBytes, sha256Hex, toArrayBuffer } from './cose-envelope.js';
+import { base64UrlDecode, base64UrlEncode, concatBytes, sha256Hex, toArrayBuffer } from './cose-envelope.js';
 import {
   signCoseSign1,
   verifyCoseSign1,
+  type DeliveryPrivateJwk,
   type DeliverySigningPrivateJwk,
   type DeliverySigningPublicJwk,
+  type EndpointManifest,
 } from './delivery-envelope.js';
 import type { CompiledProcedureArtifacts } from './procedure-template.js';
 import {
   isRosterBlobFileValue,
   isRosterCredentialAttachmentValue,
+  isRosterFieldVisible,
   isRosterFileListValue,
   isRosterFileValue,
+  openRestrictedRosterFields,
   type RosterAnyFileValue,
+  type RosterField,
   type RosterFieldValue,
 } from './roster.js';
 
@@ -1427,4 +1432,660 @@ export function exportApplicationPayloadToXml(payload: ApplicationPayloadV1): st
   }
 
   return `<?xml version="1.0" encoding="UTF-8"?>\n<SoraneApplicationPayload ${attrs.join(' ')}>\n${sections.join('\n')}\n</SoraneApplicationPayload>\n`;
+}
+
+// ============================================================================
+// 5. Role-Restricted Cipher Block Bridge (`restricted_envelopes` <-> `restricted_blocks`)
+// ============================================================================
+
+const SPOT_ENVELOPE_PREFIX = 'sdd1:';
+
+/**
+ * Converts Spot v2 role-separated encrypted envelopes (`sdd1:...`) into dCBOR
+ * `RestrictedCipherBlock` entries bound to their declared role and field IDs.
+ */
+export function restrictedBlocksFromSpotEnvelopes(
+  fields: ReadonlyArray<Pick<CddlFieldLike, 'id' | 'sensitivity' | 'allowed_roles'>>,
+  restrictedEnvelopes: Record<string, string>,
+  manifest?: Pick<EndpointManifest, 'encryption_keys'>,
+): Record<string, RestrictedCipherBlock> {
+  const blocks: Record<string, RestrictedCipherBlock> = {};
+  for (const [roleKey, envelope] of Object.entries(restrictedEnvelopes)) {
+    if (typeof envelope !== 'string' || !envelope.startsWith(SPOT_ENVELOPE_PREFIX)) {
+      throw new Error(`Invalid restricted envelope prefix for role group "${roleKey}"`);
+    }
+    const roles = roleKey.split(',').map((r) => r.trim()).filter(Boolean).sort();
+    const role = roles[0];
+    if (!role || !ROLE_RE.test(role)) {
+      throw new Error(`Invalid restricted role key "${roleKey}"`);
+    }
+    const coseEncrypt = base64UrlDecode(envelope.slice(SPOT_ENVELOPE_PREFIX.length));
+    if (coseEncrypt.length === 0) {
+      throw new Error(`Empty restricted envelope ciphertext for role "${role}"`);
+    }
+    const matchedFieldIds = fields
+      .filter((f) => {
+        if (f.sensitivity !== 'restricted') return false;
+        const fieldRoleKey = [...new Set((f.allowed_roles ?? []).map((r) => r.trim()).filter(Boolean))].sort().join(',');
+        return fieldRoleKey === roles.join(',');
+      })
+      .map((f) => f.id)
+      .sort();
+    const fieldIds = matchedFieldIds.length > 0 ? matchedFieldIds : [role];
+    const activeKey = manifest?.encryption_keys?.find((k) => k.role === role && k.status !== 'retiring');
+    const keyId = activeKey?.id || `role:${role}`;
+    blocks[role] = {
+      role,
+      key_id: keyId,
+      cose_encrypt: coseEncrypt,
+      field_ids: fieldIds,
+    };
+  }
+  return blocks;
+}
+
+/**
+ * Decrypts a single role-restricted block from an `ApplicationPayloadV1` dCBOR container,
+ * enforcing role membership and declared `field_ids` confinement (fail-closed).
+ */
+export async function openApplicationPayloadRestrictedBlock(
+  payload: ApplicationPayloadV1,
+  options: {
+    role: string;
+    recipientPrivateJwk: DeliveryPrivateJwk;
+    recipientDid: string;
+    expectedRosterId: string;
+    expectedEntryId: string;
+  },
+): Promise<{
+  role: string;
+  fieldIds: string[];
+  allowedRoles: string[];
+  values: Record<string, RosterFieldValue>;
+  audit: { envelope_id: string; roster_id: string; entry_id: string; opened_at: number; recipient_did: string };
+}> {
+  const block = payload.restricted_blocks?.[options.role];
+  if (!block) {
+    throw new Error(`No restricted_blocks entry found for role "${options.role}"`);
+  }
+  const envelope = `${SPOT_ENVELOPE_PREFIX}${base64UrlEncode(block.cose_encrypt)}`;
+  const opened = await openRestrictedRosterFields({
+    envelope,
+    recipientPrivateJwk: options.recipientPrivateJwk,
+    recipientDid: options.recipientDid,
+    expectedRosterId: options.expectedRosterId,
+    expectedEntryId: options.expectedEntryId,
+  });
+  if (!opened.allowedRoles.includes(options.role)) {
+    throw new Error(`Decrypted restricted block does not authorize role "${options.role}"`);
+  }
+  const allowedFieldSet = new Set(block.field_ids);
+  for (const key of Object.keys(opened.values)) {
+    if (!allowedFieldSet.has(key)) {
+      throw new Error(`Decrypted restricted block contains undeclared field "${key}"`);
+    }
+  }
+  return {
+    role: options.role,
+    fieldIds: [...block.field_ids],
+    ...opened,
+  };
+}
+
+// ============================================================================
+// 6. Runtime RFC 8610 CDDL Subset Parser & Structural/Constraint Validator
+// ============================================================================
+
+export interface CddlValidationIssue {
+  path: string;
+  rule: string;
+  message: string;
+}
+
+export interface CddlValidationResult {
+  valid: boolean;
+  issues: CddlValidationIssue[];
+}
+
+function stripCddlComments(text: string): string {
+  let out = '';
+  let inStr = false;
+  let escape = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      out += ch;
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inStr = false;
+    } else if (ch === '"') {
+      inStr = true;
+      out += ch;
+    } else if (ch === ';') {
+      while (i < text.length && text[i] !== '\n') i++;
+      if (i < text.length) out += '\n';
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function splitTopLevel(expr: string, delimiters: Set<string>): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let inStr = false;
+  let escape = false;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (inStr) {
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+    } else if (ch === '(') paren++;
+    else if (ch === ')') paren = Math.max(0, paren - 1);
+    else if (ch === '[') bracket++;
+    else if (ch === ']') bracket = Math.max(0, bracket - 1);
+    else if (ch === '{') brace++;
+    else if (ch === '}') brace = Math.max(0, brace - 1);
+    else if (paren === 0 && bracket === 0 && brace === 0 && delimiters.has(ch)) {
+      const part = expr.slice(start, i).trim();
+      if (part) parts.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = expr.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function findTopLevelColon(entry: string): number {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let inStr = false;
+  let escape = false;
+  for (let i = 0; i < entry.length; i++) {
+    const ch = entry[i];
+    if (inStr) {
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '(') paren++;
+    else if (ch === ')') paren = Math.max(0, paren - 1);
+    else if (ch === '[') bracket++;
+    else if (ch === ']') bracket = Math.max(0, bracket - 1);
+    else if (ch === '{') brace++;
+    else if (ch === '}') brace = Math.max(0, brace - 1);
+    else if (paren === 0 && bracket === 0 && brace === 0 && ch === ':') return i;
+  }
+  return -1;
+}
+
+function parseCddlRules(cddlText: string): { rules: Map<string, string>; firstRule: string | null } {
+  const cleaned = stripCddlComments(cddlText);
+  const rules = new Map<string, string>();
+  let firstRule: string | null = null;
+  let i = 0;
+  const len = cleaned.length;
+
+  while (i < len) {
+    while (i < len && /\s/.test(cleaned[i])) i++;
+    if (i >= len) break;
+
+    const nameMatch = cleaned.slice(i).match(/^([A-Za-z_][A-Za-z0-9._-]*)\s*=\s*/);
+    if (!nameMatch) {
+      // Skip to next line if unrecognized header line
+      const nl = cleaned.indexOf('\n', i);
+      if (nl === -1) break;
+      i = nl + 1;
+      continue;
+    }
+    const name = nameMatch[1];
+    i += nameMatch[0].length;
+    const exprStart = i;
+    let paren = 0;
+    let bracket = 0;
+    let brace = 0;
+    let inStr = false;
+    let escape = false;
+
+    while (i < len) {
+      const ch = cleaned[i];
+      if (inStr) {
+        if (escape) escape = false;
+        else if (ch === '\\') escape = true;
+        else if (ch === '"') inStr = false;
+        i++;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === '(') paren++;
+      else if (ch === ')') paren = Math.max(0, paren - 1);
+      else if (ch === '[') bracket++;
+      else if (ch === ']') bracket = Math.max(0, bracket - 1);
+      else if (ch === '{') brace++;
+      else if (ch === '}') brace = Math.max(0, brace - 1);
+      else if (ch === '\n' && paren === 0 && bracket === 0 && brace === 0) {
+        const rest = cleaned.slice(i + 1);
+        // Continue expression if next non-empty line starts a choice branch or rule continuation
+        if (/^[ \t]*(\/[ \t]|\.[a-z]+)/.test(rest)) {
+          i++;
+          continue;
+        }
+        break;
+      }
+      i++;
+    }
+    const expr = cleaned.slice(exprStart, i).trim();
+    if (expr) {
+      rules.set(name, expr);
+      if (firstRule === null) firstRule = name;
+    }
+  }
+  return { rules, firstRule };
+}
+
+function asPlainRecord(value: DcborValue): Record<string, DcborValue> | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || value instanceof Uint8Array || value instanceof CborTag) {
+    return null;
+  }
+  if (value instanceof Map) {
+    const rec: Record<string, DcborValue> = {};
+    for (const [k, v] of value.entries()) {
+      rec[String(k)] = v;
+    }
+    return rec;
+  }
+  return value as Record<string, DcborValue>;
+}
+
+function parseControlClause(clause: string): {
+  sizeMin?: number;
+  sizeMax?: number;
+  regexp?: string;
+  ge?: number;
+  le?: number;
+  gt?: number;
+  lt?: number;
+} | null {
+  const sizeRange = clause.match(/^\.size\s*\(\s*(\d+)\s*\.\.\s*(\d+)\s*\)$/);
+  if (sizeRange) return { sizeMin: Number(sizeRange[1]), sizeMax: Number(sizeRange[2]) };
+  const sizeExact = clause.match(/^\.size\s*(\d+)$/);
+  if (sizeExact) {
+    const n = Number(sizeExact[1]);
+    return { sizeMin: n, sizeMax: n };
+  }
+  const reMatch = clause.match(/^\.regexp\s+("(?:[^"\\]|\\.)*")$/);
+  if (reMatch) return { regexp: JSON.parse(reMatch[1]) as string };
+  const cmpMatch = clause.match(/^\.(ge|le|gt|lt)\s+(-?\d+)$/);
+  if (cmpMatch) return { [cmpMatch[1]]: Number(cmpMatch[2]) };
+  return null;
+}
+
+function validateBuiltinAttachment(value: DcborValue, path: string): CddlValidationIssue[] {
+  const rec = asPlainRecord(value);
+  if (!rec) {
+    return [{ path, rule: 'ApplicationAttachment', message: 'Expected attachment map' }];
+  }
+  const kind = rec.kind;
+  const validKinds = new Set(['structured_cbor', 'credential_presentation', 'xml_document', 'binary_file', 'blob_ref']);
+  if (typeof kind !== 'string' || !validKinds.has(kind)) {
+    return [{ path: `${path}.kind`, rule: 'ApplicationAttachment', message: `Invalid attachment kind: ${String(kind)}` }];
+  }
+  if (typeof rec.slot_id !== 'string' || !rec.slot_id) {
+    return [{ path: `${path}.slot_id`, rule: 'ApplicationAttachment', message: 'Attachment requires slot_id' }];
+  }
+  return [];
+}
+
+function validateCddlExpr(
+  value: DcborValue,
+  rawExpr: string,
+  rules: Map<string, string>,
+  path: string,
+  depth: number,
+  visiting: Set<string>,
+): CddlValidationIssue[] {
+  if (depth > MAX_DCBOR_DEPTH) {
+    return [{ path, rule: rawExpr, message: `Validation nesting depth exceeded ${MAX_DCBOR_DEPTH}` }];
+  }
+  const expr = rawExpr.trim();
+  if (!expr) return [];
+
+  // Choice union: Expr1 / Expr2 / ...
+  const branches = splitTopLevel(expr, new Set(['/']));
+  if (branches.length > 1) {
+    for (const branch of branches) {
+      if (validateCddlExpr(value, branch, rules, path, depth + 1, visiting).length === 0) {
+        return [];
+      }
+    }
+    return [{ path, rule: expr, message: `Value does not match any choice in (${expr})` }];
+  }
+
+  // Strip redundant outer parentheses
+  if (expr.startsWith('(') && expr.endsWith(')')) {
+    let paren = 0;
+    let wrapsAll = true;
+    for (let i = 0; i < expr.length - 1; i++) {
+      if (expr[i] === '(') paren++;
+      else if (expr[i] === ')') {
+        paren--;
+        if (paren === 0) {
+          wrapsAll = false;
+          break;
+        }
+      }
+    }
+    if (wrapsAll) {
+      return validateCddlExpr(value, expr.slice(1, -1), rules, path, depth + 1, visiting);
+    }
+  }
+
+  // Control operators: <base> .size ... / .regexp ... / .ge ... etc.
+  const controlMatch = expr.match(/^(.+?)\s+(\.(?:size|regexp|ge|le|gt|lt)\b[\s\S]*)$/);
+  if (controlMatch && !expr.startsWith('{') && !expr.startsWith('[') && !expr.startsWith('#6.')) {
+    const baseIssues = validateCddlExpr(value, controlMatch[1], rules, path, depth + 1, visiting);
+    if (baseIssues.length > 0) return baseIssues;
+    const ctrl = parseControlClause(controlMatch[2].trim());
+    if (!ctrl) return [];
+    const issues: CddlValidationIssue[] = [];
+    if (ctrl.sizeMin !== undefined || ctrl.sizeMax !== undefined) {
+      const actualLen = typeof value === 'string'
+        ? value.length
+        : value instanceof Uint8Array
+          ? value.byteLength
+          : null;
+      if (actualLen === null) {
+        issues.push({ path, rule: expr, message: 'Cannot apply .size to non-text/bytes value' });
+      } else {
+        if (ctrl.sizeMin !== undefined && actualLen < ctrl.sizeMin) {
+          issues.push({ path, rule: expr, message: `Length ${actualLen} is less than minimum ${ctrl.sizeMin}` });
+        }
+        if (ctrl.sizeMax !== undefined && actualLen > ctrl.sizeMax) {
+          issues.push({ path, rule: expr, message: `Length ${actualLen} exceeds maximum ${ctrl.sizeMax}` });
+        }
+      }
+    }
+    if (ctrl.regexp !== undefined) {
+      if (typeof value !== 'string') {
+        issues.push({ path, rule: expr, message: 'Cannot apply .regexp to non-string value' });
+      } else {
+        const re = new RegExp(ctrl.regexp, 'u');
+        if (!re.test(value)) {
+          issues.push({ path, rule: expr, message: `String does not match pattern ${ctrl.regexp}` });
+        }
+      }
+    }
+    if (ctrl.ge !== undefined || ctrl.le !== undefined || ctrl.gt !== undefined || ctrl.lt !== undefined) {
+      if (typeof value !== 'number' && typeof value !== 'bigint') {
+        issues.push({ path, rule: expr, message: 'Cannot apply numeric comparison to non-integer value' });
+      } else {
+        const n = Number(value);
+        if (ctrl.ge !== undefined && n < ctrl.ge) issues.push({ path, rule: expr, message: `Value ${n} < ${ctrl.ge}` });
+        if (ctrl.le !== undefined && n > ctrl.le) issues.push({ path, rule: expr, message: `Value ${n} > ${ctrl.le}` });
+        if (ctrl.gt !== undefined && n <= ctrl.gt) issues.push({ path, rule: expr, message: `Value ${n} <= ${ctrl.gt}` });
+        if (ctrl.lt !== undefined && n >= ctrl.lt) issues.push({ path, rule: expr, message: `Value ${n} >= ${ctrl.lt}` });
+      }
+    }
+    return issues;
+  }
+
+  // CBOR Tag: #6.<tag>(InnerExpr)
+  const tagMatch = expr.match(/^#6\.(\d+)\(([\s\S]+)\)$/);
+  if (tagMatch) {
+    const expectedTag = Number(tagMatch[1]);
+    if (!(value instanceof CborTag) || value.tag !== expectedTag) {
+      return [{ path, rule: expr, message: `Expected CBOR tag #6.${expectedTag}` }];
+    }
+    return validateCddlExpr(value.value, tagMatch[2], rules, path, depth + 1, visiting);
+  }
+
+  // Array: [(* | + | min*max) Expr]
+  if (expr.startsWith('[') && expr.endsWith(']')) {
+    if (!Array.isArray(value)) {
+      return [{ path, rule: expr, message: 'Expected array' }];
+    }
+    const inner = expr.slice(1, -1).trim();
+    const occMatch = inner.match(/^(\d*)\s*([*+])\s*(\d*)\s+([\s\S]+)$/);
+    let minItems = 0;
+    let maxItems = Number.POSITIVE_INFINITY;
+    let elemExpr = inner;
+    if (occMatch) {
+      if (occMatch[2] === '+') {
+        minItems = occMatch[1] ? Number(occMatch[1]) : 1;
+        maxItems = occMatch[3] ? Number(occMatch[3]) : Number.POSITIVE_INFINITY;
+      } else {
+        minItems = occMatch[1] ? Number(occMatch[1]) : 0;
+        maxItems = occMatch[3] ? Number(occMatch[3]) : Number.POSITIVE_INFINITY;
+      }
+      elemExpr = occMatch[4];
+    }
+    const issues: CddlValidationIssue[] = [];
+    if (value.length < minItems) {
+      issues.push({ path, rule: expr, message: `Array length ${value.length} is less than minimum ${minItems}` });
+    }
+    if (value.length > maxItems) {
+      issues.push({ path, rule: expr, message: `Array length ${value.length} exceeds maximum ${maxItems}` });
+    }
+    for (let idx = 0; idx < value.length; idx++) {
+      issues.push(...validateCddlExpr(value[idx], elemExpr, rules, `${path}[${idx}]`, depth + 1, visiting));
+    }
+    return issues;
+  }
+
+  // Map: { (? key: Expr,)* }
+  if (expr.startsWith('{') && expr.endsWith('}')) {
+    const rec = asPlainRecord(value);
+    if (!rec) {
+      return [{ path, rule: expr, message: 'Expected map/object' }];
+    }
+    const inner = expr.slice(1, -1).trim();
+    const entries = inner ? splitTopLevel(inner, new Set([','])) : [];
+    const allowedKeys = new Set<string>();
+    const issues: CddlValidationIssue[] = [];
+
+    for (const rawEntry of entries) {
+      const colonIdx = findTopLevelColon(rawEntry);
+      if (colonIdx === -1) continue;
+      let keyPart = rawEntry.slice(0, colonIdx).trim();
+      const valExpr = rawEntry.slice(colonIdx + 1).trim();
+      let optional = false;
+      if (keyPart.startsWith('?')) {
+        optional = true;
+        keyPart = keyPart.slice(1).trim();
+      }
+      if (keyPart.startsWith('"') && keyPart.endsWith('"')) {
+        keyPart = JSON.parse(keyPart) as string;
+      }
+      allowedKeys.add(keyPart);
+      if (!Object.hasOwn(rec, keyPart) || rec[keyPart] === undefined) {
+        if (!optional) {
+          issues.push({ path: `${path}.${keyPart}`, rule: expr, message: `Missing required field "${keyPart}"` });
+        }
+        continue;
+      }
+      issues.push(...validateCddlExpr(rec[keyPart], valExpr, rules, `${path}.${keyPart}`, depth + 1, visiting));
+    }
+
+    for (const actualKey of Object.keys(rec)) {
+      if (rec[actualKey] !== undefined && !allowedKeys.has(actualKey)) {
+        issues.push({ path: `${path}.${actualKey}`, rule: expr, message: `Unexpected field "${actualKey}"` });
+      }
+    }
+    return issues;
+  }
+
+  // Quoted string literal
+  if (expr.startsWith('"') && expr.endsWith('"')) {
+    const expected = JSON.parse(expr) as string;
+    return value === expected ? [] : [{ path, rule: expr, message: `Expected literal ${expr}, got ${JSON.stringify(value)}` }];
+  }
+
+  // Numeric literal
+  if (/^-?\d+$/.test(expr)) {
+    const expected = Number(expr);
+    return (typeof value === 'number' || typeof value === 'bigint') && Number(value) === expected
+      ? []
+      : [{ path, rule: expr, message: `Expected integer literal ${expected}` }];
+  }
+
+  // Built-in primitives
+  switch (expr) {
+    case 'tstr':
+    case 'text':
+      return typeof value === 'string' ? [] : [{ path, rule: expr, message: 'Expected text string (tstr)' }];
+    case 'bstr':
+    case 'bytes':
+      return value instanceof Uint8Array ? [] : [{ path, rule: expr, message: 'Expected byte string (bstr)' }];
+    case 'uint':
+      return (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) || (typeof value === 'bigint' && value >= 0n)
+        ? []
+        : [{ path, rule: expr, message: 'Expected unsigned integer (uint)' }];
+    case 'int':
+      return (typeof value === 'number' && Number.isSafeInteger(value)) || typeof value === 'bigint'
+        ? []
+        : [{ path, rule: expr, message: 'Expected integer (int)' }];
+    case 'bool':
+      return typeof value === 'boolean' ? [] : [{ path, rule: expr, message: 'Expected boolean (bool)' }];
+    case 'true':
+      return value === true ? [] : [{ path, rule: expr, message: 'Expected boolean true' }];
+    case 'false':
+      return value === false ? [] : [{ path, rule: expr, message: 'Expected boolean false' }];
+    case 'null':
+    case 'nil':
+      return value === null ? [] : [{ path, rule: expr, message: 'Expected null' }];
+    case 'any':
+    case 'FieldValue':
+      return [];
+    case 'ApplicationAttachment':
+      return validateBuiltinAttachment(value, path);
+    default: {
+      const target = rules.get(expr);
+      if (target) {
+        if (visiting.has(expr)) return [];
+        const nextVisiting = new Set(visiting);
+        nextVisiting.add(expr);
+        return validateCddlExpr(value, target, rules, path, depth + 1, nextVisiting);
+      }
+      return [{ path, rule: expr, message: `Unknown CDDL rule "${expr}"` }];
+    }
+  }
+}
+
+/**
+ * Validates a decoded dCBOR value against a standards-compliant RFC 8610 CDDL subset schema.
+ */
+export function validateDcborAgainstCddl(
+  value: DcborValue,
+  cddlText: string,
+  rootRuleName?: string,
+): CddlValidationResult {
+  const { rules, firstRule } = parseCddlRules(cddlText);
+  const root = rootRuleName || firstRule;
+  if (!root || !rules.has(root)) {
+    return {
+      valid: false,
+      issues: [{ path: '$', rule: root || '(empty)', message: `CDDL root rule "${root || ''}" not found` }],
+    };
+  }
+  const issues = validateCddlExpr(value, rules.get(root)!, rules, '$', 0, new Set([root]));
+  return { valid: issues.length === 0, issues };
+}
+
+/**
+ * Validates an `ApplicationPayloadV1` against its compiled `.procedure.md` template:
+ * pins `schema_uri` and `cddl_sha256`, maps attachment slots onto file fields, respects
+ * `visible_when` conditional requiredness, and verifies `restricted_blocks` role bindings.
+ */
+export async function validateApplicationPayloadAgainstTemplate(
+  payload: ApplicationPayloadV1,
+  compiled: CompiledProcedureArtifacts,
+): Promise<CddlValidationResult> {
+  const compiledCddl = await compileProcedureToCddl(compiled);
+  const issues: CddlValidationIssue[] = [];
+
+  if (payload.schema_uri !== compiledCddl.schemaUri) {
+    issues.push({
+      path: '$.schema_uri',
+      rule: 'schema_uri',
+      message: `Expected ${compiledCddl.schemaUri}, got ${payload.schema_uri}`,
+    });
+  }
+  if (!bytesEqual(payload.cddl_sha256, compiledCddl.cddlSha256)) {
+    issues.push({
+      path: '$.cddl_sha256',
+      rule: 'cddl_sha256',
+      message: `CDDL digest mismatch: expected ${compiledCddl.cddlSha256Hex}`,
+    });
+  }
+
+  // Build subject map merging scalar fields with attachments mapped to their slot_id
+  const subject: Record<string, DcborValue> = { ...payload.fields };
+  const fileFieldsById = new Map(
+    compiled.template.intake_fields
+      .filter((f) => f.sensitivity !== 'restricted' && f.type === 'file')
+      .map((f) => [f.id, f]),
+  );
+  const groupedAtts = new Map<string, DcborValue[]>();
+  for (const att of payload.attachments ?? []) {
+    const list = groupedAtts.get(att.slot_id) ?? [];
+    list.push(att as unknown as DcborValue);
+    groupedAtts.set(att.slot_id, list);
+  }
+  for (const [slotId, list] of groupedAtts.entries()) {
+    const def = fileFieldsById.get(slotId);
+    if (def && (def.max_files ?? 1) <= 1) {
+      subject[slotId] = list[0];
+    } else {
+      subject[slotId] = list;
+    }
+  }
+
+  const cddlRes = validateDcborAgainstCddl(subject, compiledCddl.cddl, 'ProcedureFields');
+  const intakeById = new Map(compiled.template.intake_fields.map((f) => [f.id, f]));
+  for (const issue of cddlRes.issues) {
+    // Allow missing required fields when hidden by visible_when condition
+    if (issue.message.startsWith('Missing required field "')) {
+      const fid = issue.path.replace(/^\$\./, '');
+      const fDef = intakeById.get(fid);
+      if (fDef && !isRosterFieldVisible(fDef as unknown as RosterField, payload.fields)) {
+        continue;
+      }
+    }
+    issues.push(issue);
+  }
+
+  // Validate restricted_blocks declare only restricted fields authorized for that role
+  for (const [role, block] of Object.entries(payload.restricted_blocks ?? {})) {
+    for (const fid of block.field_ids) {
+      const fDef = intakeById.get(fid);
+      if (!fDef || fDef.sensitivity !== 'restricted') {
+        issues.push({
+          path: `$.restricted_blocks.${role}.field_ids`,
+          rule: 'restricted_blocks',
+          message: `Field "${fid}" is not a restricted intake field`,
+        });
+      } else if (!(fDef.allowed_roles ?? []).includes(role)) {
+        issues.push({
+          path: `$.restricted_blocks.${role}.field_ids`,
+          rule: 'restricted_blocks',
+          message: `Role "${role}" is not authorized for restricted field "${fid}"`,
+        });
+      }
+    }
+  }
+
+  return { valid: issues.length === 0, issues };
 }

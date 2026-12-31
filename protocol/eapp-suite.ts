@@ -29,7 +29,7 @@ import type { ParsedProcedureTemplate } from './procedure-template.js';
 import { HQ_ESCROW_ROLE, type RosterEncryptionKeyEntry } from './roster.js';
 import { SPOT_V2_MAX_FIELDS } from './spot-intake.js';
 
-export type EappDomainId = 'municipal_bcp' | 'enterprise_hr' | 'b2b_procurement';
+export type EappDomainId = 'municipal_bcp' | 'municipal_welfare' | 'enterprise_hr' | 'b2b_procurement';
 
 export interface EappCatalogEntry {
   template_file: string;
@@ -61,6 +61,16 @@ export const EAPP_DOMAIN_CATALOG: readonly EappCatalogEntry[] = Object.freeze([
     required_roles: Object.freeze(['damage_inspector']),
     vc_template_id: 'risai-certificate-v1',
     legal_basis: '災害対策基本法 第90条の2',
+    audit_schema: MUNICIPAL_AUDIT_BUNDLE_SCHEMA,
+  }),
+  Object.freeze({
+    template_file: 'child-allowance.procedure.md',
+    template_id: 'child-allowance-claim-v1',
+    domain: 'municipal_welfare' as const,
+    title_ja: '児童手当 認定請求・額改定・現況届（dCBOR/CDDL・XML互換版）',
+    required_roles: Object.freeze(['my_number_officer', 'welfare_finance_officer']),
+    vc_template_id: 'child-allowance-notice-v1',
+    legal_basis: '児童手当法 第7条・番号法第16条',
     audit_schema: MUNICIPAL_AUDIT_BUNDLE_SCHEMA,
   }),
   Object.freeze({

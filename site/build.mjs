@@ -824,17 +824,18 @@ const eappGuideJa = page('電子申請スイート・文選明朝ガイド | sor
     <div class="doc">
       ${evaluationNotice}
       <section>
-        <h2>1. 対応 3 領域・4 本の実務テンプレート</h2>
+        <h2>1. 対応 4 領域・5 本の実務テンプレート</h2>
         <table>
           <thead><tr><th>領域</th><th>テンプレート</th><th>外部担当ロール</th><th>発行 VC</th><th>運用 CLI</th></tr></thead>
           <tbody>
             <tr><td>自治体・災害 BCP（避難所）</td><td><code>shelter-evacuee-bcp.procedure.md</code></td><td><code>medical_officer</code></td><td><code>shelter-evacuee-pass-v1</code></td><td><code>scripts/municipal-audit-export.mjs</code></td></tr>
             <tr><td>自治体・災害 BCP（罹災証明）</td><td><code>risai-shomei-field.procedure.md</code></td><td><code>damage_inspector</code></td><td><code>risai-certificate-v1</code></td><td><code>scripts/risai-reconcile.mjs</code></td></tr>
+            <tr><td>自治体・福祉（児童手当・dCBOR/XML）</td><td><code>child-allowance.procedure.md</code></td><td><code>my_number_officer</code>, <code>welfare_finance_officer</code></td><td><code>child-allowance-notice-v1</code></td><td><code>scripts/application-payload-cli.mjs</code></td></tr>
             <tr><td>企業人事・マイナンバー収集</td><td><code>hr-mynumber-onboarding.procedure.md</code></td><td><code>my_number_officer</code>, <code>payroll_officer</code></td><td><code>hr-employee-id-v1</code></td><td><code>scripts/hr-mynumber-ops.mjs</code></td></tr>
             <tr><td>B2B 高機密・取引先審査</td><td><code>b2b-vendor-screening.procedure.md</code></td><td><code>compliance_officer</code>, <code>finance_officer</code></td><td><code>b2b-qualified-vendor-v1</code></td><td><code>scripts/b2b-vendor-ops.mjs</code></td></tr>
           </tbody>
         </table>
-        <p>罹災証明書・入社手続き/マイナンバー収集を含む<strong>全 4 本の実務テンプレート</strong>が Web Spot（<code>/spot/</code> / <code>/app/form/</code>）で利用可能です。本人確認必須テンプレートでは、主催者設定に登録した IACA ルート証明書（DER / PEM）に基づく署名付き <code>openid4vp-v1-signed</code> JAR を発行し、申請者は W3C Digital Credentials API（OS ウォレット / マイナンバーカード mdoc）で暗号化提示できます。<code>from_id_claim</code> 項目は空欄での自動転記および手入力との照合（異体字・表記揺れは fail-closed 要人手確認）に対応しています。</p>
+        <p>罹災証明書・児童手当・入社手続き/マイナンバー収集を含む<strong>全 5 本の実務テンプレート</strong>が Web Spot（<code>/spot/</code> / <code>/app/form/</code>）で利用可能です。本人確認必須テンプレートでは、主催者設定に登録した IACA ルート証明書（DER / PEM）に基づく署名付き <code>openid4vp-v1-signed</code> JAR を発行し、申請者は W3C Digital Credentials API（OS ウォレット / マイナンバーカード mdoc）で暗号化提示できます。<code>from_id_claim</code> 項目は空欄での自動転記および手入力との照合（異体字・表記揺れは fail-closed 要人手確認）に対応しています。</p>
       </section>
       <section>
         <h2>2. 文選明朝（Bunsen Mincho）4 層フォントプロバイダー</h2>
@@ -881,11 +882,12 @@ const eappGuideEn = page('Electronic Application Suite & Bunsen Mincho | soraneS
           <tbody>
             <tr><td>Municipal Disaster BCP (Shelter)</td><td><code>shelter-evacuee-bcp.procedure.md</code></td><td><code>medical_officer</code></td><td><code>shelter-evacuee-pass-v1</code></td><td><code>scripts/municipal-audit-export.mjs</code></td></tr>
             <tr><td>Municipal Disaster BCP (Damage Cert)</td><td><code>risai-shomei-field.procedure.md</code></td><td><code>damage_inspector</code></td><td><code>risai-certificate-v1</code></td><td><code>scripts/risai-reconcile.mjs</code></td></tr>
+            <tr><td>Municipal Welfare (Child Allowance / dCBOR)</td><td><code>child-allowance.procedure.md</code></td><td><code>my_number_officer</code>, <code>welfare_finance_officer</code></td><td><code>child-allowance-notice-v1</code></td><td><code>scripts/application-payload-cli.mjs</code></td></tr>
             <tr><td>Enterprise HR &amp; My Number</td><td><code>hr-mynumber-onboarding.procedure.md</code></td><td><code>my_number_officer</code>, <code>payroll_officer</code></td><td><code>hr-employee-id-v1</code></td><td><code>scripts/hr-mynumber-ops.mjs</code></td></tr>
             <tr><td>B2B High-Confidentiality Vendor Screening</td><td><code>b2b-vendor-screening.procedure.md</code></td><td><code>compliance_officer</code>, <code>finance_officer</code></td><td><code>b2b-qualified-vendor-v1</code></td><td><code>scripts/b2b-vendor-ops.mjs</code></td></tr>
           </tbody>
         </table>
-        <p><strong>All four production templates</strong> — including Risai Shomei and HR My Number onboarding — run end-to-end in Web Spot (<code>/spot/</code> and <code>/app/form/</code>). Identity-gated templates emit signed <code>openid4vp-v1-signed</code> JAR requests pinned to organizer-registered IACA root certificates (DER/PEM), verify W3C Digital Credentials API mdoc presentations with replay protection, and auto-transcribe or fail-closed match <code>from_id_claim</code> fields.</p>
+        <p><strong>All five production templates</strong> — including Risai Shomei, Child Allowance, and HR My Number onboarding — run end-to-end in Web Spot (<code>/spot/</code> and <code>/app/form/</code>). Identity-gated templates emit signed <code>openid4vp-v1-signed</code> JAR requests pinned to organizer-registered IACA root certificates (DER/PEM), verify W3C Digital Credentials API mdoc presentations with replay protection, and auto-transcribe or fail-closed match <code>from_id_claim</code> fields.</p>
       </section>
       <section>
         <h2>2. Bunsen Mincho 4-Tier Font Provider</h2>

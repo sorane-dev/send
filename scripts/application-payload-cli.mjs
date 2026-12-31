@@ -17,7 +17,11 @@ import {
   bytesToHex,
   compileProcedureToCddl,
   decodeApplicationPayloadCbor,
+  decodeDeterministicCbor,
   exportApplicationPayloadToXml,
+  openApplicationPayloadRestrictedBlock,
+  validateApplicationPayloadAgainstTemplate,
+  validateDcborAgainstCddl,
 } from '../protocol/application-payload.js';
 import { sha256Hex } from '../protocol/cose-envelope.js';
 import {
@@ -70,6 +74,8 @@ async function runCli(argv) {
       '  node scripts/application-payload-cli.mjs compile-cddl <template.procedure.md> [--out <schema.cddl>]',
       '  node scripts/application-payload-cli.mjs pack <template.procedure.md> <values.json> --out <payload.cbor> [--xml-out <payload.xml>]',
       '  node scripts/application-payload-cli.mjs verify <payload.cbor> --template <template.procedure.md>',
+      '  node scripts/application-payload-cli.mjs validate-cddl <payload.cbor> --cddl <schema.cddl> [--root <RuleName>] [--fields-only]',
+      '  node scripts/application-payload-cli.mjs decrypt-block <payload.cbor> --role <role> --key <key.json> --did <recipient-did> --roster-id <id> --entry-id <id>',
     ].join('\n'));
     process.exit(command ? 0 : 1);
   }
@@ -174,6 +180,11 @@ async function runCli(argv) {
         `Template mismatch: payload has (${payload.procedure_id}, v${payload.schema_version}), expected (${compiled.template.id}, v${expectedCddl.schemaVersion})`,
       );
     }
+    const validation = await validateApplicationPayloadAgainstTemplate(payload, compiled);
+    if (!validation.valid) {
+      console.error(JSON.stringify({ ok: false, command: 'verify', issues: validation.issues }, null, 2));
+      process.exit(1);
+    }
     console.log(JSON.stringify({
       ok: true,
       command: 'verify',
@@ -185,6 +196,62 @@ async function runCli(argv) {
       field_count: Object.keys(payload.fields).length,
       attachment_count: payload.attachments?.length ?? 0,
       restricted_block_roles: Object.keys(payload.restricted_blocks ?? {}),
+      cddl_validated: true,
+    }, null, 2));
+    return;
+  }
+
+  if (command === 'validate-cddl') {
+    const cborPath = positional[0];
+    if (!cborPath || typeof flags.cddl !== 'string') {
+      throw new Error('validate-cddl requires <payload.cbor> --cddl <schema.cddl> [--root <RuleName>] [--fields-only]');
+    }
+    const cddlText = readFileSync(resolve(flags.cddl), 'utf8');
+    const cborBytes = new Uint8Array(readFileSync(resolve(cborPath)));
+    const decoded = decodeDeterministicCbor(cborBytes);
+    const target = flags['fields-only'] && decoded && typeof decoded === 'object' && !Array.isArray(decoded) && !(decoded instanceof Uint8Array)
+      ? decoded.fields
+      : decoded;
+    const rootRule = typeof flags.root === 'string' ? flags.root : undefined;
+    const result = validateDcborAgainstCddl(target, cddlText, rootRule);
+    if (!result.valid) {
+      console.error(JSON.stringify({ ok: false, command: 'validate-cddl', issues: result.issues }, null, 2));
+      process.exit(1);
+    }
+    console.log(JSON.stringify({
+      ok: true,
+      command: 'validate-cddl',
+      root_rule: rootRule ?? null,
+      cbor_bytes: cborBytes.length,
+    }, null, 2));
+    return;
+  }
+
+  if (command === 'decrypt-block') {
+    const cborPath = positional[0];
+    const requiredFlags = ['role', 'key', 'did', 'roster-id', 'entry-id'];
+    if (!cborPath || requiredFlags.some((k) => typeof flags[k] !== 'string')) {
+      throw new Error('decrypt-block requires <payload.cbor> --role <role> --key <key.json> --did <recipient-did> --roster-id <id> --entry-id <id>');
+    }
+    const cborBytes = new Uint8Array(readFileSync(resolve(cborPath)));
+    const payload = await decodeApplicationPayloadCbor(cborBytes);
+    const rawKey = JSON.parse(readFileSync(resolve(flags.key), 'utf8'));
+    const privateJwk = rawKey.privateJwk ?? rawKey.encryption?.privateJwk ?? rawKey;
+    const decrypted = await openApplicationPayloadRestrictedBlock(payload, {
+      role: flags.role,
+      recipientPrivateJwk: privateJwk,
+      recipientDid: flags.did,
+      expectedRosterId: flags['roster-id'],
+      expectedEntryId: flags['entry-id'],
+    });
+    console.log(JSON.stringify({
+      ok: true,
+      command: 'decrypt-block',
+      role: decrypted.role,
+      field_ids: decrypted.fieldIds,
+      allowed_roles: decrypted.allowedRoles,
+      values: decrypted.values,
+      audit: decrypted.audit,
     }, null, 2));
     return;
   }
