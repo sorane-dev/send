@@ -2,7 +2,9 @@
 import { createHash } from 'node:crypto';
 import { copyFile, cp, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseLegalIntakeConfig } from '../protocol/legal-intake.js';
+import { fetchMarkWasmAssets } from '../scripts/fetch-mark-wasm.mjs';
 import { legalIntakeSection } from './legal-intake.mjs';
 
 const root = new URL('../', import.meta.url);
@@ -727,6 +729,28 @@ const guideFiles = (await readdir(new URL('site/guide/', root), { withFileTypes:
 const labFiles = (await readdir(new URL('site/lab/', root), { withFileTypes: true }))
   .filter((entry) => entry.isFile())
   .map((entry) => entry.name);
+const autoFetchMarkWasm =
+  process.env.WORKERS_CI === '1'
+  || process.env.CF_PAGES === '1'
+  || process.env.SORANE_AUTO_FETCH_MARK_WASM === '1';
+if (autoFetchMarkWasm) {
+  const stagedCore = new URL('site/app/wasm/mark/core/sorane_mark_bg.wasm', root);
+  const stagedDiagrams = new URL('site/app/wasm/mark/diagrams/sorane_mark_bg.wasm', root);
+  const hasCore = await stat(stagedCore).then((s) => s.isFile()).catch(() => false);
+  const hasDiagrams = await stat(stagedDiagrams).then((s) => s.isFile()).catch(() => false);
+  if (!hasCore || !hasDiagrams) {
+    console.log('[build:site] fetching pinned @sorane/mark Wasm (core + diagrams)...');
+    await fetchMarkWasmAssets({
+      outDir: fileURLToPath(new URL('site/app/wasm/', root)),
+      fromDir: '',
+      govXmlOnly: false,
+      markOnly: true,
+      diagrams: true,
+      allMarkFences: false,
+      ifMissing: true,
+    });
+  }
+}
 const hasStagedWasm = await stat(new URL('site/app/wasm/', root)).then((s) => s.isDirectory()).catch(() => false);
 const spotFiles = (await readdir(new URL('site/spot/', root))).filter((file) => file !== 'sw.js');
 const onlineFormHtml = (await readFile(new URL('site/spot/index.html', root), 'utf8'))

@@ -19,6 +19,7 @@ import {
 } from '/app/protocol/github-ownership.js';
 import { safeExternalHttpUrl, safeTelHref } from '/app/protocol/knowledge-pack.js';
 import { answerProcedureQuestion } from '/app/protocol/procedure-guidance.js';
+import { renderGuideMarkdownInto } from './guide-markdown.js';
 import {
   createDisasterDemoPortalBundle,
   createSoraneOnboardingDemoPortalBundle,
@@ -402,10 +403,16 @@ function speakGuideText(text) {
   }
 }
 
-function appendMessage(speaker, text, extras = []) {
+function appendMessage(speaker, text, extras = [], options = {}) {
   const li = el('li', `guide-msg guide-msg-${speaker}`);
   if (text) {
-    li.append(el('p', 'guide-msg-text', text));
+    if (options.markdown && speaker === 'system') {
+      const body = el('div', 'guide-msg-text guide-md');
+      void renderGuideMarkdownInto(body, text);
+      li.append(body);
+    } else {
+      li.append(el('p', 'guide-msg-text', text));
+    }
   }
   for (const extra of extras) {
     if (extra) li.append(extra);
@@ -528,7 +535,9 @@ function buildFaqCard(hit) {
   const card = el('article', 'guide-card guide-card-faq');
   card.append(el('span', 'guide-card-badge', faq.category ? `FAQ · ${faq.category}` : 'FAQ'));
   card.append(el('h3', 'guide-card-title', faq.question));
-  card.append(el('p', 'guide-card-body', faq.answer));
+  const answerEl = el('div', 'guide-card-body guide-md');
+  void renderGuideMarkdownInto(answerEl, faq.answer_markdown || faq.answer);
+  card.append(answerEl);
 
   if (faq.contact) {
     const meta = el('p', 'guide-card-meta');
@@ -638,7 +647,9 @@ function buildRecommendationCard(ev) {
 function buildFallbackCard(fb) {
   const card = el('article', 'guide-card');
   card.append(el('span', 'guide-card-badge', '対象外のご相談'));
-  card.append(el('p', 'guide-card-body', fb.out_of_scope_message));
+  const fbBody = el('div', 'guide-card-body guide-md');
+  void renderGuideMarkdownInto(fbBody, fb.out_of_scope_message);
+  card.append(fbBody);
   if (fb.contact_label) {
     const meta = el('p', 'guide-card-meta');
     meta.append(`代表窓口: ${fb.contact_label}`);
@@ -1450,7 +1461,7 @@ async function handleMidFormQuestion(text) {
   const faqHits = searchPortalFaqs(state.portal, text, 2);
   const extras = faqHits.map(buildFaqCard);
   appendMessage('user', text);
-  appendMessage('system', procAnswer, extras);
+  appendMessage('system', procAnswer, extras, { markdown: true });
 
   const draftRes = await extractDraftCandidatesWithOnDeviceAi({
     form: proc.openForm.form,
@@ -1493,7 +1504,7 @@ function resetConversation() {
   els.chatLog.replaceChildren();
   updateLiveSheet();
   if (state.portal) {
-    appendMessage('system', state.portal.welcome_message);
+    appendMessage('system', state.portal.welcome_message, [], { markdown: true });
     renderQuickPrompts(state.portal.quick_prompts);
     setStatus('ご相談内容を入力するか、下のボタンからお選びください。');
   }
@@ -1663,7 +1674,7 @@ async function resumeGitHubOAuthCallbackIfPresent() {
   };
   state.activeProcedure = proc;
   els.chatLog.replaceChildren();
-  appendMessage('system', state.portal.welcome_message);
+  appendMessage('system', state.portal.welcome_message, [], { markdown: true });
   renderQuickPrompts(state.portal.quick_prompts);
   await applyVerifiedGitHubOwnership(proc, attToken, verified.attestation);
   return true;

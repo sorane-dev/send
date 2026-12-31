@@ -22,6 +22,7 @@ import {
   loadProcedurePortal,
   openSignedProcedurePortal,
   parsePortalFragment,
+  parseSitesFaqDataJson,
   PORTAL_TOKEN_MAX_BYTES,
   PROCEDURE_PORTAL_SCHEMA,
   publishProcedurePortal,
@@ -486,4 +487,35 @@ test('Sorane onboarding demo bundle serves comprehensive 12-FAQ corpus, triage, 
     signing_public_key: 'demo-ml-dsa-87-public-key-placeholder',
   });
   assert.ok(sealedCommitter.envelope.startsWith('sdd1:'));
+});
+
+test('answer_markdown roundtrips in parseSitesFaqDataJson and validateProcedurePortal', async () => {
+  const parsed = parseSitesFaqDataJson({
+    version: 'abc123def456',
+    entries: [
+      {
+        id: 'faq-md-sample',
+        question: 'Markdown 対応テスト',
+        answer: '太字 と コード と リンク',
+        answer_markdown: '**太字** と `code` と [公式](https://sorane.dev)',
+        url: 'https://sorane.dev/faq.html#sample',
+        updated: '2026-12-31',
+      },
+    ],
+  });
+  assert.equal(parsed.faqs[0].answer, '太字 と コード と リンク');
+  assert.equal(parsed.faqs[0].answer_markdown, '**太字** と `code` と [公式](https://sorane.dev)');
+
+  const demo = await createDisasterDemoPortalBundle(RELAY_BASE);
+  const withMd = validateProcedurePortal({
+    ...demo.portal,
+    faqs: [
+      {
+        ...demo.portal.faqs[0],
+        answer_markdown: '**重要**: `safe` な Markdown',
+      },
+      ...demo.portal.faqs.slice(1),
+    ],
+  });
+  assert.equal(withMd.faqs[0].answer_markdown, '**重要**: `safe` な Markdown');
 });
