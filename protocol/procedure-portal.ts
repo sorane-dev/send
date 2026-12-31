@@ -104,12 +104,21 @@ export interface PortalFormRef {
   value: string;
 }
 
+export interface PortalDepartmentDelegation {
+  department_id: string;
+  department_name: string;
+  department_did: string;
+  allowed_procedure_ids: string[];
+  expires_at: number;
+}
+
 export interface PortalProcedureEntry {
   procedure_id: string;
   title: string;
   summary: string;
   estimated_minutes?: number;
   form_ref: PortalFormRef;
+  department_id?: string;
   triggers: string[];
   eligibility?: PortalEligibilityCondition;
   match_reason: string;
@@ -153,6 +162,7 @@ export interface ProcedurePortalV1 {
   faqs: PortalFaqEntry[];
   faq_pack_ref?: PortalFaqPackRef;
   okfc_pack_ref?: PortalOkfcPackRef;
+  delegated_departments?: PortalDepartmentDelegation[];
   triage_questions: PortalTriageQuestion[];
   procedures: PortalProcedureEntry[];
   issued_at: number;
@@ -433,12 +443,18 @@ export function validateProcedurePortal(raw: unknown): ProcedurePortalV1 {
           ? p.wallet_hints.map((h, hi) => requireNonEmptyString(h, `procedures[${idx}].wallet_hints[${hi}]`, 80))
           : (() => { throw new Error(`wallet_hints must be an array in procedure ${procedureId}`); })());
 
+    const departmentId = optionalString(p.department_id, `procedures[${idx}].department_id`, 64);
+    if (departmentId && !ID_RE.test(departmentId)) {
+      throw new Error(`Invalid department_id on procedure ${procedureId}: ${departmentId}`);
+    }
+
     return {
       procedure_id: procedureId,
       title: requireNonEmptyString(p.title, `procedures[${idx}].title`, 120),
       summary: requireNonEmptyString(p.summary, `procedures[${idx}].summary`, 320),
       ...(estimatedMinutes !== undefined ? { estimated_minutes: estimatedMinutes } : {}),
       form_ref: { kind: refKind, value: refVal },
+      ...(departmentId ? { department_id: departmentId } : {}),
       triggers,
       ...(eligibility ? { eligibility } : {}),
       match_reason: requireNonEmptyString(p.match_reason, `procedures[${idx}].match_reason`, 240),
@@ -581,6 +597,63 @@ export function validateProcedurePortal(raw: unknown): ProcedurePortalV1 {
     throw new Error('Portal requires valid integer issued_at < expires_at timestamps');
   }
 
+  let delegatedDepartments: PortalDepartmentDelegation[] | undefined;
+  const depMap = new Map<string, PortalDepartmentDelegation>();
+  if (data.delegated_departments !== undefined) {
+    if (!Array.isArray(data.delegated_departments) || data.delegated_departments.length > 16) {
+      throw new Error('delegated_departments must be an array (max 16)');
+    }
+    delegatedDepartments = data.delegated_departments.map((item, idx) => {
+      const d = asObject(item, `delegated_departments[${idx}]`);
+      const departmentId = requireNonEmptyString(d.department_id, `delegated_departments[${idx}].department_id`, 64);
+      if (!ID_RE.test(departmentId) || depMap.has(departmentId)) {
+        throw new Error(`Invalid or duplicate department_id: ${departmentId}`);
+      }
+      const departmentName = requireNonEmptyString(d.department_name, `delegated_departments[${idx}].department_name`, 120);
+      const departmentDid = requireNonEmptyString(d.department_did, `delegated_departments[${idx}].department_did`, 4096);
+      if (!departmentDid.startsWith('did:jwk:')) {
+        throw new Error(`delegated_departments[${idx}].department_did must be a did:jwk identifier`);
+      }
+      if (!Array.isArray(d.allowed_procedure_ids) || d.allowed_procedure_ids.length < 1 || d.allowed_procedure_ids.length > 12) {
+        throw new Error(`delegated_departments[${idx}].allowed_procedure_ids must contain 1 to 12 procedure IDs`);
+      }
+      const allowedProcIds = d.allowed_procedure_ids.map((pid, pi) => {
+        const s = requireNonEmptyString(pid, `delegated_departments[${idx}].allowed_procedure_ids[${pi}]`, 64);
+        if (!procIds.has(s)) {
+          throw new Error(`delegated department ${departmentId} references unknown procedure: ${s}`);
+        }
+        return s;
+      });
+      if (new Set(allowedProcIds).size !== allowedProcIds.length) {
+        throw new Error(`delegated department ${departmentId} has duplicate allowed_procedure_ids`);
+      }
+      const depExp = d.expires_at;
+      if (typeof depExp !== 'number' || !Number.isSafeInteger(depExp) || depExp <= issuedAt || depExp > expiresAt) {
+        throw new Error(`delegated department ${departmentId} requires issued_at < expires_at <= portal.expires_at`);
+      }
+      const entry: PortalDepartmentDelegation = {
+        department_id: departmentId,
+        department_name: departmentName,
+        department_did: departmentDid,
+        allowed_procedure_ids: allowedProcIds,
+        expires_at: depExp,
+      };
+      depMap.set(departmentId, entry);
+      return entry;
+    });
+  }
+
+  for (const proc of procedures) {
+    if (!proc.department_id) continue;
+    const dep = depMap.get(proc.department_id);
+    if (!dep) {
+      throw new Error(`Procedure ${proc.procedure_id} references unknown delegated department: ${proc.department_id}`);
+    }
+    if (!dep.allowed_procedure_ids.includes(proc.procedure_id)) {
+      throw new Error(`Delegated department ${proc.department_id} is not authorized for procedure ${proc.procedure_id}`);
+    }
+  }
+
   return {
     schema: PROCEDURE_PORTAL_SCHEMA,
     portal_id: portalId,
@@ -594,6 +667,7 @@ export function validateProcedurePortal(raw: unknown): ProcedurePortalV1 {
     faqs,
     ...(faqPackRef ? { faq_pack_ref: faqPackRef } : {}),
     ...(okfcPackRef ? { okfc_pack_ref: okfcPackRef } : {}),
+    ...(delegatedDepartments && delegatedDepartments.length > 0 ? { delegated_departments: delegatedDepartments } : {}),
     triage_questions: triageQuestions,
     procedures,
     issued_at: issuedAt,
@@ -815,6 +889,65 @@ export async function loadProcedurePortalFromSite(
   return { ...loaded, pointer };
 }
 
+export interface PortalProcedureTarget {
+  signerDid: string;
+  departmentName: string;
+  departmentId?: string;
+  delegated: boolean;
+  expiresAt: number;
+}
+
+/**
+ * Resolves the authoritative expected signer DID for a portal procedure entry:
+ * - Undelegated procedures MUST be signed by `portal.organizer_did`.
+ * - Delegated procedures (`department_id` set) MUST match an explicitly declared,
+ *   non-expired entry in `portal.delegated_departments` authorizing `entry.procedure_id`.
+ */
+export function expectedSignerForPortalProcedure(
+  portal: ProcedurePortalV1,
+  entry: PortalProcedureEntry,
+  nowSec?: number,
+): PortalProcedureTarget {
+  if (!entry.department_id) {
+    return {
+      signerDid: portal.organizer_did,
+      departmentName: portal.organizer_name,
+      delegated: false,
+      expiresAt: portal.expires_at,
+    };
+  }
+  const dep = (portal.delegated_departments ?? []).find((d) => d.department_id === entry.department_id);
+  if (!dep) {
+    throw new Error(`Procedure ${entry.procedure_id} references unknown delegated department: ${entry.department_id}`);
+  }
+  if (!dep.allowed_procedure_ids.includes(entry.procedure_id)) {
+    throw new Error(`Delegated department ${dep.department_id} is not authorized for procedure ${entry.procedure_id}`);
+  }
+  if (nowSec !== undefined && dep.expires_at < nowSec) {
+    throw new Error(`Delegated department ${dep.department_id} authorization has expired`);
+  }
+  return {
+    signerDid: dep.department_did,
+    departmentName: dep.department_name,
+    departmentId: dep.department_id,
+    delegated: true,
+    expiresAt: dep.expires_at,
+  };
+}
+
+/** Resolves department metadata and organizer confirmation code for UI display before submission. */
+export async function resolvePortalProcedureTarget(
+  portal: ProcedurePortalV1,
+  procedureId: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<PortalProcedureTarget & { organizerCode: string }> {
+  const entry = portal.procedures.find((p) => p.procedure_id === procedureId);
+  if (!entry) throw new Error(`Portal does not contain procedure: ${procedureId}`);
+  const target = expectedSignerForPortalProcedure(portal, entry, nowSec);
+  const organizerCode = await spotOrganizerCode(target.signerDid);
+  return { ...target, organizerCode };
+}
+
 export async function createSignedProcedurePortal(
   definition: Omit<ProcedurePortalV1, 'schema' | 'organizer_did'>,
   signing: { privateJwk: DeliverySigningPrivateJwk; publicJwk: DeliverySigningPublicJwk },
@@ -827,10 +960,16 @@ export async function createSignedProcedurePortal(
   });
   const ownerHash = await keyHashFromDid(organizerDid);
   for (const proc of portal.procedures) {
+    const target = expectedSignerForPortalProcedure(portal, proc);
+    const expectedOwnerHash = target.delegated ? await keyHashFromDid(target.signerDid) : ownerHash;
     if (proc.form_ref.kind === 'online_form_id') {
       const parsed = parseOnlineFormId(proc.form_ref.value);
-      if (!parsed || parsed.owner !== ownerHash) {
-        throw new Error(`Procedure ${proc.procedure_id} form_ref owner does not match portal organizer DID`);
+      if (!parsed || parsed.owner !== expectedOwnerHash) {
+        throw new Error(
+          target.delegated
+            ? `Procedure ${proc.procedure_id} form_ref owner does not match delegated department ${target.departmentId} DID`
+            : `Procedure ${proc.procedure_id} form_ref owner does not match portal organizer DID`,
+        );
       }
     }
   }
@@ -884,12 +1023,18 @@ export async function openSignedProcedurePortal(
   if (portal.expires_at <= nowSec) {
     throw new Error('Procedure portal has expired');
   }
-  const expectedOwnerHash = await keyHashFromDid(expectedOrganizerDid);
+  const organizerOwnerHash = await keyHashFromDid(expectedOrganizerDid);
   for (const proc of portal.procedures) {
+    const target = expectedSignerForPortalProcedure(portal, proc);
+    const expectedOwnerHash = target.delegated ? await keyHashFromDid(target.signerDid) : organizerOwnerHash;
     if (proc.form_ref.kind === 'online_form_id') {
       const parsedRef = parseOnlineFormId(proc.form_ref.value);
       if (!parsedRef || parsedRef.owner !== expectedOwnerHash) {
-        throw new Error(`Procedure ${proc.procedure_id} references a form owned by a different organizer`);
+        throw new Error(
+          target.delegated
+            ? `Procedure ${proc.procedure_id} references a form whose owner does not match delegated department ${target.departmentId}`
+            : `Procedure ${proc.procedure_id} references a form owned by a different organizer`,
+        );
       }
     }
   }
@@ -1096,19 +1241,28 @@ export async function resolvePortalProcedureForm(
 ): Promise<OpenSpotFormV2> {
   const entry = portal.procedures.find((p) => p.procedure_id === procedureId);
   if (!entry) throw new Error(`Portal does not contain procedure: ${procedureId}`);
+  const target = expectedSignerForPortalProcedure(portal, entry, nowSec);
   let openForm: OpenSpotFormV2;
   if (entry.form_ref.kind === 'online_form_id') {
     const parsed = parseOnlineFormId(entry.form_ref.value);
-    const portalOwner = await keyHashFromDid(portal.organizer_did);
-    if (!parsed || parsed.owner !== portalOwner) {
-      throw new Error(`Procedure ${procedureId} owner does not match portal organizer`);
+    const expectedOwner = await keyHashFromDid(target.signerDid);
+    if (!parsed || parsed.owner !== expectedOwner) {
+      throw new Error(
+        target.delegated
+          ? `Procedure ${procedureId} owner does not match delegated department ${target.departmentId}`
+          : `Procedure ${procedureId} owner does not match portal organizer`,
+      );
     }
     openForm = await loadOnlineForm(base, entry.form_ref.value, fetchImpl);
   } else {
-    openForm = await openSignedSpotFormV2(entry.form_ref.value, portal.organizer_did, fetchImpl, nowSec);
+    openForm = await openSignedSpotFormV2(entry.form_ref.value, target.signerDid, fetchImpl, nowSec);
   }
-  if (openForm.form.receiverDid !== portal.organizer_did) {
-    throw new Error(`Procedure ${procedureId} receiver DID does not match portal organizer`);
+  if (openForm.form.receiverDid !== target.signerDid) {
+    throw new Error(
+      target.delegated
+        ? `Procedure ${procedureId} receiver DID does not match delegated department ${target.departmentId}`
+        : `Procedure ${procedureId} receiver DID does not match portal organizer`,
+    );
   }
   return openForm;
 }
