@@ -290,6 +290,66 @@ export function createPortalUi(deps) {
     }
   }
 
+  function addDelegatedDepartmentRow(initial = {}) {
+    const container = $('portal-delegated-list');
+    if (!container) return;
+    const row = document.createElement('div');
+    row.className = 'portal-faq-row portal-delegated-row';
+
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'portal-dep-name';
+    nameInput.maxLength = 120;
+    nameInput.placeholder = '担当課名（例: 福祉課・児童手当担当）';
+    nameInput.setAttribute('aria-label', '担当課名');
+    nameInput.value = initial.departmentName || '';
+
+    const didInput = document.createElement('input');
+    didInput.type = 'text';
+    didInput.className = 'portal-dep-did';
+    didInput.maxLength = 4096;
+    didInput.placeholder = '担当課 DID（did:jwk:...）';
+    didInput.setAttribute('aria-label', '担当課 DID');
+    didInput.value = initial.departmentDid || '';
+
+    const formIdInput = document.createElement('input');
+    formIdInput.type = 'text';
+    formIdInput.className = 'portal-dep-form-id';
+    formIdInput.maxLength = 120;
+    formIdInput.placeholder = '担当課の公開フォーム ID（86 文字）';
+    formIdInput.setAttribute('aria-label', '担当課の公開フォーム ID');
+    formIdInput.value = initial.onlineFormId || '';
+
+    const titleInput = document.createElement('input');
+    titleInput.type = 'text';
+    titleInput.className = 'portal-dep-title';
+    titleInput.maxLength = 100;
+    titleInput.placeholder = '手続き名（例: 児童手当 認定請求）';
+    titleInput.setAttribute('aria-label', '委任手続き名');
+    titleInput.value = initial.title || '';
+
+    const metaRow = document.createElement('div');
+    metaRow.className = 'portal-faq-meta';
+
+    const trigInput = document.createElement('input');
+    trigInput.type = 'text';
+    trigInput.className = 'portal-dep-triggers';
+    trigInput.maxLength = 200;
+    trigInput.placeholder = '勧奨キーワード（カンマ区切り）';
+    trigInput.setAttribute('aria-label', '委任手続きの勧奨キーワード');
+    trigInput.value = Array.isArray(initial.triggers) ? initial.triggers.join(', ') : '';
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'btn ghost small-btn';
+    removeBtn.textContent = '削除';
+    removeBtn.addEventListener('click', () => row.remove());
+
+    metaRow.append(trigInput, removeBtn);
+    row.append(nameInput, didInput, formIdInput, titleInput, metaRow);
+    container.append(row);
+  }
+
   function openPortalEditor(portalSlugId = null) {
     const rosters = sortedRosters();
     if (rosters.length === 0) {
@@ -318,6 +378,15 @@ export function createPortalUi(deps) {
     $('portal-contact-phone').value = existing?.contactPhone || '';
 
     renderProcedureSelector(existing?.procedures || []);
+
+    const delList = $('portal-delegated-list');
+    if (delList) {
+      delList.replaceChildren();
+      const existingDelegated = Array.isArray(existing?.delegatedEntries) ? existing.delegatedEntries : [];
+      for (const d of existingDelegated) addDelegatedDepartmentRow(d);
+      const delDetails = $('portal-delegated-details');
+      if (delDetails) delDetails.open = existingDelegated.length > 0;
+    }
 
     const faqList = $('portal-faq-list');
     faqList.replaceChildren();
@@ -501,6 +570,59 @@ export function createPortalUi(deps) {
       const expiresAt = nowSec + DEFAULT_PORTAL_TTL_SEC;
       const slug = editingPortalId || slugifyId(title, 'portal');
 
+      const delegatedRows = [...($('portal-delegated-list')?.querySelectorAll('.portal-delegated-row') || [])];
+      const delegatedDepartments = [];
+      const storedDelegatedEntries = [];
+      const depIdByDid = new Map();
+      for (let i = 0; i < delegatedRows.length; i++) {
+        const row = delegatedRows[i];
+        const departmentName = row.querySelector('.portal-dep-name')?.value?.trim() || '';
+        const departmentDid = row.querySelector('.portal-dep-did')?.value?.trim() || '';
+        const onlineFormId = row.querySelector('.portal-dep-form-id')?.value?.trim() || '';
+        const procTitle = row.querySelector('.portal-dep-title')?.value?.trim() || '';
+        const triggers = splitTokens(row.querySelector('.portal-dep-triggers')?.value || '', 24, 64);
+        if (!departmentName && !departmentDid && !onlineFormId && !procTitle) continue;
+        if (!departmentName || !departmentDid || !onlineFormId || !procTitle) {
+          throw new Error(`担当課委任 ${i + 1} 件目は課名・DID・フォーム ID・手続き名をすべて入力してください。`);
+        }
+        let procId = slugifyId(procTitle, `dept-proc-${i + 1}`);
+        while (usedProcIds.has(procId)) {
+          procId = `${procId.slice(0, 56)}-${i + 1}`;
+        }
+        usedProcIds.add(procId);
+
+        let depEntry = depIdByDid.get(departmentDid);
+        if (!depEntry) {
+          depEntry = {
+            department_id: slugifyId(departmentName, `dept-${delegatedDepartments.length + 1}`),
+            department_name: departmentName.slice(0, 120),
+            department_did: departmentDid,
+            allowed_procedure_ids: [],
+            expires_at: expiresAt,
+          };
+          depIdByDid.set(departmentDid, depEntry);
+          delegatedDepartments.push(depEntry);
+        }
+        depEntry.allowed_procedure_ids.push(procId);
+        const effectiveTriggers = triggers.length > 0 ? triggers : [procTitle.slice(0, 40), departmentName.slice(0, 40)];
+        portalProcedures.push({
+          procedure_id: procId,
+          title: procTitle.slice(0, 100),
+          summary: `${departmentName}が担当する「${procTitle}」の受付手続きです。`.slice(0, 240),
+          form_ref: { kind: 'online_form_id', value: onlineFormId },
+          department_id: depEntry.department_id,
+          triggers: effectiveTriggers,
+          match_reason: `担当課（${departmentName}）の「${procTitle}」をご案内します。`,
+        });
+        storedDelegatedEntries.push({
+          departmentName,
+          departmentDid,
+          onlineFormId,
+          title: procTitle,
+          triggers: effectiveTriggers,
+        });
+      }
+
       const { signedPortalToken, portalId } = await createSignedProcedurePortal(
         {
           portal_id: slug,
@@ -515,6 +637,7 @@ export function createPortalUi(deps) {
             ...(contactPhone ? { contact_phone: contactPhone } : {}),
           },
           faqs,
+          ...(delegatedDepartments.length > 0 ? { delegated_departments: delegatedDepartments } : {}),
           triage_questions: [],
           procedures: portalProcedures,
           issued_at: nowSec,
@@ -543,6 +666,7 @@ export function createPortalUi(deps) {
         contactPhone,
         faqs,
         procedures: storedProcedures,
+        delegatedEntries: storedDelegatedEntries,
         publishedAt: Date.now(),
         expiresAt,
         organizerCode,
@@ -566,6 +690,7 @@ export function createPortalUi(deps) {
   function bindPortalEvents() {
     $('btn-portal-new')?.addEventListener('click', () => openPortalEditor(null));
     $('btn-portal-add-faq')?.addEventListener('click', () => addFaqRow());
+    $('btn-portal-add-delegated')?.addEventListener('click', () => addDelegatedDepartmentRow());
     $('input-portal-import-faq')?.addEventListener('change', async (e) => {
       const file = e.target.files?.[0];
       e.target.value = '';

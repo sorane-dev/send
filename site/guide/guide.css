@@ -243,6 +243,10 @@ body {
   border-color: #93a7f5;
 }
 
+.guide-card-ai-draft {
+  border-left: 4px solid var(--guide-accent);
+}
+
 .guide-card-receipt {
   background: var(--guide-success-bg);
   border-color: #86efac;

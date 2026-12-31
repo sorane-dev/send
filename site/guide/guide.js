@@ -5,7 +5,9 @@
 import {
   buildGitHubAppAuthorizeUrl,
   createPkceChallenge,
+  OnDeviceLanguageModelProvider,
 } from '/app/protocol/ai-assistant.js';
+import { extractDraftCandidatesWithOnDeviceAi } from '/app/protocol/concierge-ai.js';
 import { sha256Hex } from '/app/protocol/cose-envelope.js';
 import { DEFAULT_PUBLIC_RELAY_URL } from '/app/protocol/findability.js';
 import {
@@ -27,6 +29,7 @@ import {
   loadProcedurePortalFromSite,
   parsePortalFragment,
   resolvePortalProcedureForm,
+  resolvePortalProcedureTarget,
   runPortalConciergeTurn,
   searchPortalFaqs,
   SORANE_ONBOARDING_DEMO_PORTAL_ID,
@@ -96,6 +99,8 @@ const byId = (id) => document.getElementById(id);
 const els = {
   portalTitle: byId('guide-portal-title'),
   organizerCode: byId('guide-organizer-code'),
+  aiBadge: byId('guide-ai-badge'),
+  ttsToggleBtn: byId('btn-tts-toggle'),
   importVcBtn: byId('btn-import-vc'),
   importVcInput: byId('input-import-vc'),
   fontSizeBtn: byId('btn-font-size'),
@@ -124,10 +129,13 @@ const els = {
   sheetCloseBtn: byId('btn-sheet-close'),
 };
 
+const onDeviceAiProvider = new OnDeviceLanguageModelProvider();
+
 /**
  * @typedef {Object} ActiveProcedureState
  * @property {any} entry
  * @property {any} openForm
+ * @property {any} target
  * @property {Record<string, any>} values
  * @property {number} fieldIndex
  * @property {string | null} editingFieldId
@@ -153,6 +161,8 @@ const state = {
   activeProcedure: null,
   /** @type {{ configured: boolean, client_id?: string, allowed_redirect_uris?: string[] }} */
   githubOAuthConfig: { configured: false },
+  ttsEnabled: false,
+  onDeviceAiAvailable: false,
   busy: false,
   lastQuery: '',
 };
@@ -380,6 +390,18 @@ function scrollChatToBottom() {
   els.chatLog.scrollTop = els.chatLog.scrollHeight;
 }
 
+function speakGuideText(text) {
+  if (!state.ttsEnabled || !text || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(String(text).slice(0, 400));
+    u.lang = 'ja-JP';
+    window.speechSynthesis.speak(u);
+  } catch {
+    // Ignore TTS failures on unsupported environments.
+  }
+}
+
 function appendMessage(speaker, text, extras = []) {
   const li = el('li', `guide-msg guide-msg-${speaker}`);
   if (text) {
@@ -390,6 +412,7 @@ function appendMessage(speaker, text, extras = []) {
   }
   els.chatLog.append(li);
   scrollChatToBottom();
+  if (speaker !== 'user' && text) speakGuideText(text);
   return li;
 }
 
@@ -592,6 +615,12 @@ function buildRecommendationCard(ev) {
     card.append(el('span', 'guide-card-badge', '送信済み'));
   }
   card.append(el('h3', 'guide-card-title', p.title));
+  if (p.department_id) {
+    const dep = (state.portal?.delegated_departments || []).find((d) => d.department_id === p.department_id);
+    if (dep) {
+      card.append(el('p', 'guide-card-meta', `🏢 担当窓口（委任）: ${dep.department_name}`));
+    }
+  }
   card.append(el('p', 'guide-card-body', p.summary));
   card.append(el('p', 'guide-card-meta', `該当理由: ${p.match_reason}${p.estimated_minutes ? ` / 目安 ${p.estimated_minutes} 分` : ''}`));
   if (p.wallet_hints?.length) {
@@ -692,7 +721,10 @@ function renderWalletAttributeDisclosureCard(proc, hint) {
   const card = el('div', 'guide-card guide-card-disclosure');
   card.append(el('span', 'guide-card-badge', 'ウォレット開示確認'));
   card.append(el('h3', 'guide-card-title', `「${hint.title}」から引き出す項目を確認してください`));
-  card.append(el('p', 'guide-card-meta', `送信先: ${state.portal.organizer_name}（確認コード ${state.organizerCode}）`));
+  const destName = proc.target?.departmentName || state.portal.organizer_name;
+  const destCode = proc.target?.organizerCode || state.organizerCode;
+  const destSuffix = proc.target?.delegated ? ' / 担当課委任' : '';
+  card.append(el('p', 'guide-card-meta', `送信先: ${destName}（確認コード ${destCode}${destSuffix}）`));
   const purpose = proc.openForm.form.procedure?.guidance?.purpose;
   if (purpose) card.append(el('p', 'guide-card-meta', `利用目的: ${purpose}`));
 
@@ -779,7 +811,10 @@ function renderCredentialDisclosureCard(proc, field, hint) {
   const card = el('div', 'guide-card guide-card-disclosure');
   card.append(el('span', 'guide-card-badge', 'デジタル証明書の添付確認'));
   card.append(el('h3', 'guide-card-title', `「${hint.title}」から開示する項目を確認してください`));
-  card.append(el('p', 'guide-card-meta', `発行元: ${hint.issuerName || '不明'} / 提出先: ${state.portal.organizer_name}（${state.organizerCode}）`));
+  const destName = proc.target?.departmentName || state.portal.organizer_name;
+  const destCode = proc.target?.organizerCode || state.organizerCode;
+  const destSuffix = proc.target?.delegated ? ' / 担当課委任' : '';
+  card.append(el('p', 'guide-card-meta', `発行元: ${hint.issuerName || '不明'} / 提出先: ${destName}（${destCode}${destSuffix}）`));
 
   const checklist = el('div', 'guide-checklist');
   for (const reqKey of spec.required_claims) {
@@ -1151,7 +1186,10 @@ function renderReviewCard(proc) {
   if (form.procedure?.guidance?.purpose) {
     card.append(el('p', 'guide-card-meta', `利用目的: ${form.procedure.guidance.purpose}`));
   }
-  card.append(el('p', 'guide-card-meta', `送信先: ${state.portal.organizer_name}（確認コード ${state.organizerCode}）`));
+  const destName = proc.target?.departmentName || state.portal.organizer_name;
+  const destCode = proc.target?.organizerCode || state.organizerCode;
+  const destSuffix = proc.target?.delegated ? ' / 担当課委任' : '';
+  card.append(el('p', 'guide-card-meta', `送信先: ${destName}（確認コード ${destCode}${destSuffix}）`));
 
   const dl = el('dl', 'guide-summary-dl');
   for (const field of findVisibleFields(form, proc.values)) {
@@ -1286,6 +1324,61 @@ function renderReceiptCard(entry, title, envelope, receiptCode, submittedOnline,
   setStatus(`「${title}」の控え番号 ${receiptCode}`);
 }
 
+function renderDraftCandidatesCard(proc, candidates, usedOnDeviceAi) {
+  const card = el('div', 'guide-card guide-card-disclosure guide-card-ai-draft');
+  card.append(el('span', 'guide-card-badge', usedOnDeviceAi ? '🤖 端末内 AI 下書き候補' : '下書き候補の確認'));
+  card.append(el('h3', 'guide-card-title', '入力文から抽出した下書き候補を確認してください'));
+  card.append(el('p', 'guide-card-meta', '自動確定・自動送信は行いません。内容を確認し、申請書に反映する項目だけを選んでください。'));
+
+  const checklist = el('div', 'guide-checklist');
+  /** @type {Array<{ candidate: any, cb: HTMLInputElement }>} */
+  const toggles = [];
+  for (const c of candidates) {
+    const label = el('label');
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.checked = true;
+    const valStr = Array.isArray(c.value) ? c.value.join('・') : String(c.value);
+    label.append(cb, el('span', '', `${c.label}: ${valStr}${c.reason ? `（${c.reason}）` : ''}`));
+    checklist.append(label);
+    toggles.push({ candidate: c, cb });
+  }
+  card.append(checklist);
+
+  const actions = el('div', 'guide-card-actions');
+  const applyBtn = el('button', 'guide-btn', '選んだ下書き候補を反映');
+  applyBtn.type = 'button';
+  applyBtn.addEventListener('click', () => {
+    let applied = 0;
+    for (const item of toggles) {
+      if (!item.cb.checked) continue;
+      proc.values[item.candidate.fieldId] = item.candidate.value;
+      proc.confirmedPrefillIds.add(item.candidate.fieldId);
+      applied += 1;
+    }
+    updateLiveSheet();
+    const nextIdx = findFirstUnfilledVisibleIndex(proc.openForm.form, proc.values);
+    if (nextIdx < 0) {
+      renderReviewCard(proc);
+    } else {
+      proc.fieldIndex = nextIdx;
+      proc.editingFieldId = null;
+      updateLiveSheet();
+      renderActiveFieldCard();
+    }
+    setStatus(applied > 0 ? `下書き候補を ${applied} 項目反映しました。` : '下書き候補は反映せず、順番に入力します。');
+  });
+  const skipBtn = el('button', 'guide-btn secondary', '使わずに自分で入力する');
+  skipBtn.type = 'button';
+  skipBtn.addEventListener('click', () => {
+    renderActiveFieldCard();
+  });
+  actions.append(applyBtn, skipBtn);
+  card.append(actions);
+
+  appendMessage('system', '入力内容から下書き候補が見つかりました。反映前に必ずご確認ください。', [card]);
+}
+
 async function startProcedureById(procedureId) {
   if (state.busy || !state.portal) return;
   const entry = state.portal.procedures.find((p) => p.procedure_id === procedureId);
@@ -1296,11 +1389,13 @@ async function startProcedureById(procedureId) {
     const openForm = state.mode === 'demo' && state.demoBundle?.formsByProcedureId?.[procedureId]
       ? state.demoBundle.formsByProcedureId[procedureId]
       : await resolvePortalProcedureForm(state.portal, procedureId, relayBase, relayFetch);
+    const target = await resolvePortalProcedureTarget(state.portal, procedureId);
 
     /** @type {ActiveProcedureState} */
     const proc = {
       entry,
       openForm,
+      target,
       values: Object.create(null),
       fieldIndex: 0,
       editingFieldId: null,
@@ -1316,13 +1411,28 @@ async function startProcedureById(procedureId) {
       previousSubmissions: state.completedSubmissions,
     }, state.portal);
 
-    appendMessage('system', `「${openForm.form.title}」を始めます。チャットで順にご回答いただくか、右側（上部）の申請書シートからいつでも修正できます。`);
+    const targetNote = target.delegated
+      ? `（担当窓口: ${target.departmentName} / 確認コード ${target.organizerCode}）`
+      : '';
+    appendMessage('system', `「${openForm.form.title}」${targetNote}を始めます。チャットで順にご回答いただくか、右側（上部）の申請書シートからいつでも修正できます。`);
 
     if (prefillCandidates.length > 0) {
       proc.walletAttributesOffered = false;
       renderPrefillCard(proc, prefillCandidates);
     } else {
-      renderActiveFieldCard();
+      const draftRes = state.lastQuery
+        ? await extractDraftCandidatesWithOnDeviceAi({
+            form: openForm.form,
+            userText: state.lastQuery,
+            existingValues: proc.values,
+            provider: onDeviceAiProvider,
+          })
+        : { usedOnDeviceAi: false, candidates: [] };
+      if (draftRes.candidates.length > 0) {
+        renderDraftCandidatesCard(proc, draftRes.candidates, draftRes.usedOnDeviceAi);
+      } else {
+        renderActiveFieldCard();
+      }
     }
   } catch (error) {
     appendMessage('system', `手続きを開けませんでした：${error.message}`);
@@ -1332,7 +1442,7 @@ async function startProcedureById(procedureId) {
   }
 }
 
-function handleMidFormQuestion(text) {
+async function handleMidFormQuestion(text) {
   const proc = state.activeProcedure;
   if (!proc) return;
   const field = proc.openForm.form.fields[proc.fieldIndex];
@@ -1341,7 +1451,19 @@ function handleMidFormQuestion(text) {
   const extras = faqHits.map(buildFaqCard);
   appendMessage('user', text);
   appendMessage('system', procAnswer, extras);
-  setStatus('質問に回答しました。申請入力を続けられます。');
+
+  const draftRes = await extractDraftCandidatesWithOnDeviceAi({
+    form: proc.openForm.form,
+    userText: text,
+    existingValues: proc.values,
+    provider: onDeviceAiProvider,
+  });
+  if (draftRes.candidates.length > 0) {
+    renderDraftCandidatesCard(proc, draftRes.candidates, draftRes.usedOnDeviceAi);
+    setStatus('入力文から下書き候補を抽出しました。確認後に反映できます。');
+  } else {
+    setStatus('質問に回答しました。申請入力を続けられます。');
+  }
 }
 
 function handleComposerText(rawText) {
@@ -1363,6 +1485,11 @@ function resetConversation() {
   state.activeProcedure = null;
   state.unlockedWallet = null;
   state.lastQuery = '';
+  try {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+  } catch { /* ignore */ }
   els.chatLog.replaceChildren();
   updateLiveSheet();
   if (state.portal) {
@@ -1521,10 +1648,12 @@ async function resumeGitHubOAuthCallbackIfPresent() {
     ? state.demoBundle.formsByProcedureId[entry.procedure_id]
     : await resolvePortalProcedureForm(state.portal, entry.procedure_id, relayBase, relayFetch);
 
+  const target = await resolvePortalProcedureTarget(state.portal, entry.procedure_id);
   /** @type {ActiveProcedureState} */
   const proc = {
     entry,
     openForm,
+    target,
     values: pending.draftValues && typeof pending.draftValues === 'object' ? { ...pending.draftValues } : Object.create(null),
     fieldIndex: 0,
     editingFieldId: null,
@@ -1553,6 +1682,24 @@ async function init() {
       els.fontSizeBtn.textContent = '文字を標準に戻す';
     }
   });
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window && els.ttsToggleBtn) {
+    els.ttsToggleBtn.hidden = false;
+    els.ttsToggleBtn.addEventListener('click', () => {
+      state.ttsEnabled = !state.ttsEnabled;
+      els.ttsToggleBtn.setAttribute('aria-pressed', state.ttsEnabled ? 'true' : 'false');
+      els.ttsToggleBtn.textContent = state.ttsEnabled ? '🔇 読み上げ中' : '🔊 読み上げ';
+      if (!state.ttsEnabled) {
+        try { window.speechSynthesis.cancel(); } catch { /* ignore */ }
+      }
+    });
+  }
+  onDeviceAiProvider.isAvailable().then((avail) => {
+    state.onDeviceAiAvailable = avail;
+    if (avail && els.aiBadge) {
+      els.aiBadge.textContent = '🤖 端末内 AI';
+      els.aiBadge.hidden = false;
+    }
+  }).catch(() => {});
   els.importVcBtn?.addEventListener('click', () => els.importVcInput?.click());
   els.importVcInput?.addEventListener('change', async (event) => {
     const file = event.target?.files?.[0];
