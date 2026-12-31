@@ -15,8 +15,10 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import uniffi.send_crypto_ffi.buildApplicationPayloadPinJson
 import uniffi.send_crypto_ffi.decodeDeterministicCborJson
 import uniffi.send_crypto_ffi.encodeDeterministicCborJson
+import uniffi.send_crypto_ffi.verifyApplicationPayloadPinJson
 import uniffi.send_crypto_ffi.verifyPortalPointer
 import uniffi.send_crypto_ffi.verifyProcedurePortal
 import java.net.URI
@@ -774,6 +776,14 @@ object WalletClaimMapping {
 object DeterministicCbor {
     fun encodeJson(json: String): ByteArray = encodeDeterministicCborJson(json)
     fun decodeToJson(bytes: ByteArray): String = decodeDeterministicCborJson(bytes)
+    fun buildApplicationPayloadPin(
+        formJson: String,
+        answersJson: String,
+        entryId: String,
+        nowSec: Long,
+    ): String = buildApplicationPayloadPinJson(formJson, answersJson, entryId, nowSec.toULong())
+    fun verifyApplicationPayloadPin(formJson: String, pinJson: String): String =
+        verifyApplicationPayloadPinJson(formJson, pinJson)
 }
 
 internal fun parseOnlineFormOwnerHash(id: String): String? = runCatching {

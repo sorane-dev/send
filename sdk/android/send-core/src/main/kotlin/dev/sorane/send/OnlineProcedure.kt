@@ -9,7 +9,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import uniffi.send_crypto_ffi.SealedEnvelope
-import uniffi.send_crypto_ffi.sealProcedureResponse
+import uniffi.send_crypto_ffi.sealProcedureResponseWithForm
 import uniffi.send_crypto_ffi.verifyProcedureForm
 import java.net.URI
 import java.security.MessageDigest
@@ -50,8 +50,10 @@ data class ProcedureQuestion(
                     it.content.matches(Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}"))
                 ) it else null
             }
-            "number" -> (value as? JsonPrimitive)?.content?.toDoubleOrNull()
-                ?.takeIf { it.isFinite() }?.let(::JsonPrimitive)
+            "number" -> (value as? JsonPrimitive)?.content?.let { raw ->
+                raw.toLongOrNull()?.let(::JsonPrimitive)
+                    ?: raw.toDoubleOrNull()?.takeIf { it.isFinite() }?.let(::JsonPrimitive)
+            }
             "boolean" -> (value as? JsonPrimitive)?.takeUnless { it.isString }
                 ?.booleanOrNull?.let(::JsonPrimitive)
             "select" -> (value as? JsonPrimitive)?.takeIf { it.isString && it.content in options }
@@ -81,6 +83,7 @@ class OpenOnlineProcedure internal constructor(
     internal val formDigest: String,
     internal val rosterId: String,
     internal val manifest: String,
+    internal val verifiedFormJson: String,
 ) {
     fun normalize(answers: Map<String, JsonElement>): JsonObject = buildJsonObject {
         for (question in questions) {
@@ -170,6 +173,7 @@ class OnlineProcedureClient(
             formDigest = base64(payload.toByteArray().sha256()),
             rosterId = form.string("rosterId"),
             manifest = manifest,
+            verifiedFormJson = payload,
         )
     }
 
@@ -178,8 +182,15 @@ class OnlineProcedureClient(
             val payload = form.normalize(answers).toString()
             require(payload.toByteArray().size <= 8192) { "回答が長すぎます。" }
             val entry = "ent_${base64(ByteArray(12).also(SecureRandom()::nextBytes))}"
-            sealProcedureResponse(form.manifest, form.formDigest, form.rosterId, entry,
-                payload, Instant.now().epochSecond.toULong())
+            sealProcedureResponseWithForm(
+                form.manifest,
+                form.verifiedFormJson,
+                form.formDigest,
+                form.rosterId,
+                entry,
+                payload,
+                Instant.now().epochSecond.toULong(),
+            )
         }
 
     suspend fun submit(form: OpenOnlineProcedure, sealed: SealedEnvelope) = withContext(Dispatchers.IO) {

@@ -1,6 +1,6 @@
 # URLスコープ型 対話申請コンシェルジュ UX 設計書
 
-> - **ステータス**: 設計案 v0.1（実装前レビュー用・防災デモ先行）
+> - **ステータス**: 実装済み（Phase 1〜3 主要基盤反映済み；iOS ネイティブ Digital Credentials 提示のみ Apple `IdentityDocumentServices` 権限待ち）
 > - **位置づけ**: `soraneSend` の既存基盤（`SpotFormV2`・`.procedure.md`・`online-form`・OID4VP / mdoc / SD-JWT VC・端末内暗号化ウォレット・`Knowledge Pack v1`）を統合し、**URL ごとにカスタマイズされた FAQ と申請手続きの閉じたセット**の範囲で、「相談 → 手続き勧奨 → チャット内申請書記入 → Wallet からの属性・添付書類引き出し → E2EE 暗号化提出」を一貫提供する申請者 UX の設計仕様。
 > - **関連設計書**: [名簿管理・QR・VC・AI 補助](roster-management-ja.md) / [電子申請スイート統合ガイド](electronic-application-suite-ja.md) / [避難所 BCP 設計書（Step 1）](shelter-bcp-step1-ja.md) / [罹災証明書モデル設計書（Step 2）](risai-shomei-step2-ja.md) / [アプリ内 AI・BYOAI 設計](ai-assistant-and-byoai-ja.md) / [OID4VP / mdoc / DC API](oid4vp-mdoc-dc-api.md) / [申請テンプレート書式](../procedure-template-ja.md) / [ADR-0003: OKFC 手続きポータル連携・AI FAQ 調製パイプライン](https://github.com/sorane-dev/sorane/blob/main/docs/adr/0003-okfc-procedure-portal-and-ai-faq-pipeline.md)
 
@@ -40,13 +40,13 @@
 
 - ポータル本体: 窓口メタデータ、カスタム FAQ、要件確認質問、勧奨ルール、各手続きへの `form_ref`。
 - `form_ref`: 同一主催者 `owner` が公開した 86 文字の `online_form_id`（`GET /api/delivery/v1/forms/:id` で取得・検証）、または軽量手続き向けのインライン `SpotFormV2` 署名トークン。
-- `form_ref` を解決した際は、**`form_ref` の署名者 `owner` がポータル自身の `owner` と一致すること**を必ず検証する（Phase 2 で担当課別 DID 委任へ拡張余地を残す）。
+- `form_ref` を解決した際は、**`form_ref` の署名者 `owner` がポータル自身の `owner` または期限内 `delegated_departments` に委任された担当課 DID と一致すること**を必ず検証する（実装済み）。
 
 ### 2.2 スキーマ定義（TypeScript 案）
 
 ```ts
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// 新規予定: protocol/procedure-portal.ts
+// 実装済み: protocol/procedure-portal.ts
 
 export const PROCEDURE_PORTAL_SCHEMA = 'sorane.procedure.portal.v1';
 
@@ -301,7 +301,7 @@ export interface RosterCredentialAttachmentValue {
 | --- | --- | --- | --- | --- |
 | **1（Phase 1）** | **避難所チェックイン** | [`shelter-evacuee-bcp.procedure.md`](../templates/shelter-evacuee-bcp.procedure.md)（簡易デモ用に [`shelter-registration.procedure.md`](../templates/shelter-registration.procedure.md) も選択可） | 任意で Wallet から氏名・生年月日・被災前住所を引き出し。持病メモは `medical_officer` 限定暗号化 | `evacuee-pass-v1` (`dev.sorane.evacuee.1`) |
 | **2（Phase 1）** | **罹災証明書 交付申請** | [`risai-shomei-field.procedure.md`](../templates/risai-shomei-field.procedure.md) | ① や Wallet から `full_name`, `birth_date`, `pre_disaster_address`, `contact_phone` を確認付きプリフィル。本人確認（マイナンバーカード / mDL）＋被害写真（E2EE Blob） | `risai-certificate-v1` (`dev.sorane.disaster-certificate.1`) |
-| **3（Phase 2）** | **被災者支援・減免申請（仮称 `disaster-relief-benefit-v1`）** | Phase 2 新設予定 | ② で交付された `risai-certificate-v1` を `accept_credentials` 付き添付欄から Wallet 引き出しして提出する循環デモ | （支援受付控え） |
+| **3（Phase 2・実装済み）** | **被災者支援・減免申請（`disaster-relief-benefit-v1`）** | [`disaster-relief-benefit.procedure.md`](../templates/disaster-relief-benefit.procedure.md) | ② で交付された `risai-certificate-v1` を `accept_credentials` 付き添付欄から Wallet 引き出しして提出する循環デモ | （支援受付控え） |
 
 ### 5.3 エンドツーエンド操作シーケンス
 
@@ -338,7 +338,7 @@ sequenceDiagram
   Guide->>Relay: 暗号化 Blob + COSE 暗号化封筒送信
   Relay-->>Staff: 台帳回収・審査・罹災証明 VC 発行
 
-  opt Phase 2: 証明書再利用の循環デモ
+  opt 証明書再利用の循環デモ (実装済み)
     Staff-->>Wallet: 交付済み risai-certificate-v1 を保管
     User->>Guide: 支援・減免申請の添付欄で "ウォレットの罹災証明を添付"
     Wallet-->>Guide: 最小開示の提示トークンを暗号化添付
@@ -371,7 +371,7 @@ sequenceDiagram
 
 ## 7. 実装ロードマップと検証計画
 
-### Phase 1: コア仕様 ＋ 防災デモ MVP
+### Phase 1: コア仕様 ＋ 防災デモ MVP（実装済み）
 
 - `protocol/procedure-portal.ts`: `ProcedurePortalV1` スキーマ検証、署名・検証、`portal_id` 生成/照合、スコープ内 BM25F 検索、決定的 `eligibility` 判定、共通項目プリフィル抽出。
 - `protocol/roster.ts` / `protocol/procedure-template.ts`: `accept_credentials` および `RosterCredentialAttachmentValue` の後方互換追加。
@@ -381,28 +381,28 @@ sequenceDiagram
   - 単体テスト `test/procedure-portal.test.mjs`（署名・改ざん拒否、`owner` 不一致拒否、閉世界検索、`eligibility` 判定、共通項目プリフィル、`accept_credentials` バリデーション）
   - Playwright E2E `test/browser/procedure-concierge.mjs`（相談 → 要件確認 → 勧奨 → Wallet 属性引き出し → 避難所チェックイン送信 → 共通項目引き継ぎ → 罹災証明書申請・添付・暗号化送信）
 
-### Phase 2: 主催者ポータル発行 UI ＋ `sites` / OKFC 連携 ＋ VC 循環デモ
+### Phase 2: 主催者ポータル発行 UI ＋ `sites` / OKFC 連携 ＋ VC 循環デモ（実装済み）
 
 - [ADR-0003](https://github.com/sorane-dev/sorane/blob/main/docs/adr/0003-okfc-procedure-portal-and-ai-faq-pipeline.md) に基づき、FAQ 正本の編集・承認・深夜／リリース時再ビルド・未署名 `.okfc` 生成は `sites` 側へ委譲し、`send` 側は `faq_pack_ref` / `okfc_pack_ref`（SHA-256 検証付き）と署名 CLI（`scripts/pack-procedure-portal.mjs`）で取り込む。
-- `/app/` に、複数の受付手続きとカスタム FAQ を束ねた署名付き窓口 URL / QR 発行 UI を追加。
-- 交付済み `risai-certificate-v1` VC を端末内 Wallet へ格納し、3 本目手続き（被災者支援・減免申請）の `accept_credentials` 添付欄から引き出して提出する循環デモ。
-- `faq` リポの自治体オーバーレイパックから特定トピックを `ProcedurePortalV1.faqs` へ変換する CLI。
+- `sorane-dev/sites` 側で `/.well-known/sorane-portal.json` 配信、`_headers` / Cloudflare Workers `public-worker` の CORS/CORP パリティ、および Webhook 連動更新ワークフロー例（`docs/examples/portal-pointer-sync.yml`）を整備済み。
+- `/app/` に、複数の受付手続きとカスタム FAQ を束ねた署名付き窓口 URL / QR 発行 UI を実装済み。
+- 交付済み `risai-certificate-v1` VC を端末内 Wallet へ格納し、3 本目手続き（[`disaster-relief-benefit.procedure.md`](../templates/disaster-relief-benefit.procedure.md)）の `accept_credentials` 添付欄から引き出して提出する循環デモを実装済み。
 
-### Phase 3: 端末内 AI 強化・モバイル SDK・形式検証
+### Phase 3: 端末内 AI 強化・モバイル SDK・形式検証（主要機能実装済み）
 
-- 端末内 AI（`LanguageModel` / ML Kit / Apple Foundation Models）による自由文からの下書き候補抽出（確認カード必須）および音声入力・読み上げの統合。
-- Android / iOS ネイティブアプリからの窓口ポータル閲覧・Wallet 引き出し連携。
-- Lean 4 `DeliverySpec/ProcedurePortal.lean` による閉世界・主催者バインディング・最小開示定理の検証。
+- 端末内 AI（`LanguageModel` / ML Kit / Apple Foundation Models）による自由文からの下書き候補抽出（確認カード必須）およびルールベース補助を実装済み。
+- Android / iOS ネイティブアプリからの窓口ポータル閲覧・`delegated_departments` 検証・dCBOR `application_payload_cbor` 埋め込み／検証・Deep Link（App Links / Universal Links）連携を実装済み（iOS ネイティブ Digital Credentials 提示 `DigitalCredentialPresenter.swift` は Apple `IdentityDocumentServices` 権限付与待ち）。
+- Lean 4 `DeliverySpec/ProcedurePortal.lean` による閉世界・主催者バインディング・最小開示定理の検証を実装済み。
 
 ---
 
-## 8. 実装着手前の確認事項（Open Decisions）
+## 8. 実装着手前の確認事項（決定済み）
 
-Phase 1 の実装に入る前に、以下 4 点を確定する。
+以下 4 点はいずれも確定・反映済み。
 
-| # | 論点 | 選択肢 | 推奨案 |
+| # | 論点 | 選択肢 | 確定方針 |
 | --- | --- | --- | --- |
-| 1 | 申請者向け対話窓口の URL パス | `/app/guide/` vs `/guide/` | **`/app/guide/`**（既存の `/app/form/` と対になり、CSP・配信設定・PWA スコープを揃えやすい） |
+| 1 | 申請者向け対話窓口の URL パス | `/app/guide/` vs `/guide/` | **採用済み: `/app/guide/`**（既存の `/app/form/` と対になり、CSP・配信設定・PWA スコープを揃えやすい） |
 | 2 | ポータル定義の配信エンドポイント | 既存 `/api/delivery/v1/forms/:id` 再利用 vs 専用 `/api/delivery/v1/portals/:id` 新設 | **採用済み: 既存 `/forms/:id` 再利用**（新設エンドポイント・KVS 変更なし。TS / Rust リレーの検証のみ `sorane-portal:` 対応に拡張） |
-| 3 | 複数手続き間の宛先 DID | 同一主催者 DID 統一 vs 担当課別 DID への委任 | **Phase 1 は同一主催者 DID に統一**し、Phase 2 で担当課別 DID 委任へ拡張 |
-| 4 | デモ環境でのテスト用 Wallet カード投入導線 | 評価版 UI 内に投入ボタンを用意 vs 外部ツール/事前インポートのみ | **評価版（`#demo=`）限定で「テスト用マイナンバーカード・交付済み罹災証明 VC を追加」ボタンを用意**（本番ポータルでは非表示） |
+| 3 | 複数手続き間の宛先 DID | 同一主催者 DID 統一 vs 担当課別 DID への委任 | **採用済み: `delegated_departments` による担当課別 DID 委任**（期限・許可手続きスコープを検証、未指定時は同一主催者 DID に統一） |
+| 4 | デモ環境でのテスト用 Wallet カード投入導線 | 評価版 UI 内に投入ボタンを用意 vs 外部ツール/事前インポートのみ | **採用済み: 評価版（`#demo=`）限定で「テスト用マイナンバーカード・交付済み罹災証明 VC を追加」ボタンを用意**（本番ポータルでは非表示） |
