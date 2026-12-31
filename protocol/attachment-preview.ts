@@ -2,7 +2,7 @@
 /**
  * Zero-knowledge, lazy-loaded WebAssembly attachment preview helpers for
  * `@sorane/xml` v0.13.0 (`sorane-dev/xml`: consolidated from `@sorane/gov-xml`; Japanese official/security/geospatial XML / SVG / ZIP / PDF + offline XMLDSig/XAdES-LTV/PAdES-LTV, ZIP-embedded PDF verification, XXE/XSLT/XSW audit & CDR disarming)
- * and `@sorane/mark` v0.14.0 (`sorane-dev/mark`: Markdown / `.procedure.md` / receipt certificates).
+ * and `@sorane/mark` v1.2.0 (`sorane-dev/mark`: Markdown / `.procedure.md` / receipt certificates / guide chat).
  *
  * All document bytes stay strictly inside browser memory and render inside a
  * `<iframe sandbox="">` with scripts, network, and same-origin access disabled.
@@ -11,19 +11,19 @@
 export const PINNED_SORANE_MARK_RELEASE = {
   repo: 'sorane-dev/mark',
   govXmlRepo: 'sorane-dev/xml',
-  tag: 'v0.14.0',
+  tag: 'v1.2.0',
   govXmlTag: 'v0.13.0',
-  markVersion: '0.14.0',
+  markVersion: '1.2.0',
   govXmlVersion: '0.13.0',
   typesetVersion: '0.3.1',
   assets: {
     govXmlWasm: 'sorane-xml-0.13.0-wasm.tar.gz',
-    markWasm: 'sorane-mark-0.14.0-wasm.tar.gz',
+    markWasm: 'sorane-mark-1.2.0-wasm.tar.gz',
     typesetWasm: 'sorane-typeset-0.3.1-wasm.tar.gz',
   },
   sha256: {
     'sorane-xml-0.13.0-wasm.tar.gz': '73f29cb5851826e77a0583c68fd3adf9d80a08a076143cef15a4098ce72bbadf',
-    'sorane-mark-0.14.0-wasm.tar.gz': 'd3b80ab3c355f397c1aa5b75109324cc3ea3990706b3b1285f4131ded0cffccc',
+    'sorane-mark-1.2.0-wasm.tar.gz': '8558392947435484d9ba6e2d204ca03a244f6e291a6f0fee1c3ab3d958fbdadd',
     'sorane-typeset-0.3.1-wasm.tar.gz': '27ab952ddc8a0045bbf1a70bbae18e6d415e248757be0fb92db0309603e80f1c',
   },
 } as const;

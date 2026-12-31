@@ -83,6 +83,7 @@ export interface PortalFaqEntry {
   id: string;
   question: string;
   answer: string;
+  answer_markdown?: string;
   keywords?: string[];
   category?: string;
   related_procedure_ids?: string[];
@@ -570,6 +571,9 @@ export function validateProcedurePortal(raw: unknown): ProcedurePortalV1 {
       id,
       question: requireNonEmptyString(f.question, `faqs[${idx}].question`, 200),
       answer: requireNonEmptyString(f.answer, `faqs[${idx}].answer`, 1200),
+      ...(f.answer_markdown !== undefined
+        ? { answer_markdown: requireNonEmptyString(f.answer_markdown, `faqs[${idx}].answer_markdown`, 8000) }
+        : {}),
       ...(keywords ? { keywords } : {}),
       ...(f.category !== undefined ? { category: requireNonEmptyString(f.category, `faqs[${idx}].category`, 64) } : {}),
       ...(relatedProcIds ? { related_procedure_ids: relatedProcIds } : {}),
@@ -1095,6 +1099,9 @@ export function parseSitesFaqDataJson(
 
     const question = requireNonEmptyString(e.question, `faq_pack.entries[${idx}].question`, 200);
     const answer = requireNonEmptyString(e.answer, `faq_pack.entries[${idx}].answer`, 2400);
+    const answerMarkdown = typeof e.answer_markdown === 'string' && e.answer_markdown.trim()
+      ? requireNonEmptyString(e.answer_markdown, `faq_pack.entries[${idx}].answer_markdown`, 8000)
+      : undefined;
 
     let keywords: string[] | undefined;
     if (Array.isArray(e.keywords)) {
@@ -1142,6 +1149,7 @@ export function parseSitesFaqDataJson(
       id,
       question,
       answer,
+      ...(answerMarkdown ? { answer_markdown: answerMarkdown } : {}),
       ...(keywords ? { keywords } : {}),
       ...(category ? { category } : {}),
       ...(relatedProcIds ? { related_procedure_ids: relatedProcIds } : {}),

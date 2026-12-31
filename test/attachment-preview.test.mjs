@@ -61,10 +61,11 @@ test('classifyPreviewKind detects official XML/ZIP/SVG and Markdown files by ext
   assert.equal(classifyPreviewKind({ filename: 'photo.png', mimeType: 'image/png' }), null);
   assert.equal(PINNED_SORANE_MARK_RELEASE.repo, 'sorane-dev/mark');
   assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlRepo, 'sorane-dev/xml');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.14.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v1.2.0');
   assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlTag, 'v0.13.0');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.markVersion, '0.14.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.markVersion, '1.2.0');
   assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.13.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.assets.markWasm, 'sorane-mark-1.2.0-wasm.tar.gz');
   assert.equal(PINNED_SORANE_MARK_RELEASE.assets.govXmlWasm, 'sorane-xml-0.13.0-wasm.tar.gz');
   assert.equal(DEFAULT_GOV_XML_LOADER_URL, './wasm/gov-xml/loader.mjs');
   assert.equal(DEFAULT_MARK_LOADER_URL, './wasm/mark/loader.mjs');

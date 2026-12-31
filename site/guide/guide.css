@@ -589,3 +589,126 @@ body {
   outline-offset: 2px;
   box-shadow: 0 0 0 5px var(--guide-focus);
 }
+
+/* Scoped styles for sanitized @sorane/mark content inside /app/guide/ chat cards & bubbles */
+.guide-md {
+  color: inherit;
+  line-height: 1.65;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.guide-md > :first-child {
+  margin-top: 0;
+}
+
+.guide-md > :last-child {
+  margin-bottom: 0;
+}
+
+.guide-md p,
+.guide-md ul,
+.guide-md ol,
+.guide-md blockquote,
+.guide-md pre,
+.guide-md table,
+.guide-md aside.callout,
+.guide-md figure {
+  margin: 0.55rem 0;
+}
+
+.guide-md h1,
+.guide-md h2,
+.guide-md h3,
+.guide-md h4 {
+  font-size: 1em;
+  font-weight: 700;
+  line-height: 1.4;
+  margin: 0.7rem 0 0.3rem;
+}
+
+.guide-md ul,
+.guide-md ol {
+  padding-left: 1.35rem;
+}
+
+.guide-md li + li {
+  margin-top: 0.2rem;
+}
+
+.guide-md a {
+  color: var(--guide-accent);
+  text-decoration: underline;
+}
+
+.guide-md code {
+  background: #f1f5f9;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.88em;
+  padding: 0.08rem 0.3rem;
+}
+
+.guide-md pre {
+  background: #f8fafc;
+  border: 1px solid var(--guide-border);
+  border-radius: 8px;
+  overflow-x: auto;
+  padding: 0.65rem 0.8rem;
+}
+
+.guide-md pre code {
+  background: transparent;
+  padding: 0;
+}
+
+.guide-md blockquote {
+  border-left: 3px solid var(--guide-accent);
+  color: var(--guide-muted);
+  margin-left: 0;
+  padding: 0.15rem 0 0.15rem 0.75rem;
+}
+
+.guide-md table {
+  border-collapse: collapse;
+  display: block;
+  font-size: 0.9em;
+  max-width: 100%;
+  overflow-x: auto;
+  width: 100%;
+}
+
+.guide-md th,
+.guide-md td {
+  border: 1px solid var(--guide-border);
+  padding: 0.35rem 0.55rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.guide-md th {
+  background: #f1f5f9;
+  font-weight: 700;
+}
+
+.guide-md aside.callout {
+  background: var(--guide-accent-soft);
+  border: 1px solid #c7d2fe;
+  border-left: 4px solid var(--guide-accent);
+  border-radius: 8px;
+  padding: 0.55rem 0.75rem;
+}
+
+.guide-md svg,
+.guide-md figure.diagram img {
+  display: block;
+  height: auto;
+  max-width: 100%;
+}
+
+.guide-md .mermaid,
+.guide-md .d2,
+.guide-md .sorane-diagram {
+  margin: 0.6rem 0;
+  overflow-x: auto;
+}
