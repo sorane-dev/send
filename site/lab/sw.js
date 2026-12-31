@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'sorane-send-lab-';
-const CACHE_NAME = `${CACHE_PREFIX}v40`;
+const CACHE_NAME = `${CACHE_PREFIX}v41`;
 const ASSETS = [
   './',
   './index.html',
@@ -39,6 +39,7 @@ const ASSETS = [
   '../app/protocol/agent-oid4vp.js',
   '../app/protocol/agent-workflow.js',
   '../app/protocol/ai-assistant.js',
+  '../app/protocol/application-payload.js',
   '../app/protocol/attachment-preview.js',
   '../app/protocol/knowledge-pack.js',
   '../app/protocol/alias-normalization.js',
