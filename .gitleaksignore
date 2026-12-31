@@ -1,0 +1,25 @@
+# Reviewed false positives in reachable Git history (CODE-CI-02).
+# Never add path-wide ignores; list exact commit:file:rule:line fingerprints only.
+
+# Synthetic test fixtures in procedure-portal, vc-verifier, ACVP PQC vectors, organization well-known, and relay router unit tests.
+5c60aa736fa6b036d93f6a35a9a45dbff93be871:test/procedure-portal.test.mjs:generic-api-key:99
+5c60aa736fa6b036d93f6a35a9a45dbff93be871:test/procedure-portal.test.mjs:generic-api-key:363
+5c60aa736fa6b036d93f6a35a9a45dbff93be871:test/procedure-portal.test.mjs:generic-api-key:469
+73d7e125137a43455f4937a89a27b8156faa5c0f:crates/send-relay-bin/src/router/tests/delegation_and_threads.rs:generic-api-key:1170
+73d7e125137a43455f4937a89a27b8156faa5c0f:crates/send-relay-bin/src/router/tests/identity_and_oid4vp.rs:jwt:2332
+73d7e125137a43455f4937a89a27b8156faa5c0f:crates/send-relay-bin/src/router/tests/core_and_inbox.rs:generic-api-key:338
+73d7e125137a43455f4937a89a27b8156faa5c0f:crates/send-relay-bin/src/router/tests/core_and_inbox.rs:generic-api-key:1089
+a42df87b534f6f1f236cfe99108cfe4ea8899cc1:crates/send-relay-bin/src/router/tests.rs:jwt:7020
+db1a082c6009fd0c88bf6c5f06f98acc0b004717:test/fixtures/organization-well-known.json:generic-api-key:4
+10d13c4acbf16ef004c94ee952dd1839f05cffe4:test/fixtures/acvp-pqc-vectors.json:generic-api-key:9
+10d13c4acbf16ef004c94ee952dd1839f05cffe4:test/fixtures/acvp-pqc-vectors.json:generic-api-key:16
+0ee5beb292752bcc7b09b6f0438212f3b6f3002d:crates/send-relay-bin/src/tee_gcp.rs:generic-api-key:387
+0ee5beb292752bcc7b09b6f0438212f3b6f3002d:crates/send-relay-bin/src/router/tests.rs:generic-api-key:702
+0ee5beb292752bcc7b09b6f0438212f3b6f3002d:crates/send-relay-bin/src/router/tests.rs:generic-api-key:6181
+0ee5beb292752bcc7b09b6f0438212f3b6f3002d:crates/send-relay-bin/src/router/tests.rs:generic-api-key:6666
+0ee5beb292752bcc7b09b6f0438212f3b6f3002d:test/vc-verifier.test.mjs:generic-api-key:246
+0ee5beb292752bcc7b09b6f0438212f3b6f3002d:test/vc-verifier.test.mjs:generic-api-key:886
+
+# Client-side browser localStorage key names (constants, not credentials).
+0ee5beb292752bcc7b09b6f0438212f3b6f3002d:protocol/alias-vault.ts:generic-api-key:52
+0ee5beb292752bcc7b09b6f0438212f3b6f3002d:protocol/delivery-client.ts:generic-api-key:2295
