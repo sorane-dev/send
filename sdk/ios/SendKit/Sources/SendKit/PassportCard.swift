@@ -130,3 +130,42 @@ public func readPassport(
         }
     }
 }
+
+/// Reads only `EF.DG1`, `EF.SOD`, and optional `EF.DG11` for Mikaki's `link_only` intake contract.
+/// Never selects or reads `EF.DG2` portraits.
+public func readPassportForMikakiLinkOnly(
+    mrzLine2: String,
+    card: CardTransport,
+    maxTransceiveLength: Int = 261
+) throws -> MikakiPassportLinkOnlyPayload {
+    let bridge = CardTransportBridge(card: card)
+    do {
+        return try readPassportMikakiLinkOnly(
+            mrzLine2: mrzLine2,
+            transport: bridge,
+            maxTransceiveLength: UInt32(maxTransceiveLength)
+        )
+    } catch let error as PassportReadError {
+        if let transportErr = bridge.transportError {
+            throw transportErr
+        }
+        switch error {
+        case .AccessFailed:
+            throw PhysicalCardReadError(reason: .passportAccessFailed)
+        case .InvalidData:
+            throw PhysicalCardReadError(reason: .invalidCardData)
+        case .UnsupportedPace:
+            throw PhysicalCardReadError(reason: .unsupportedPassport)
+        }
+    }
+}
+
+/// Extracts `EF.DG1`, `EF.SOD`, and optional `EF.DG11` from a local CBOR passport copy,
+/// strictly stripping `EF.DG2` portraits and all other data groups.
+public func extractMikakiPassportLinkOnly(fromCbor cbor: Data) throws -> MikakiPassportLinkOnlyPayload {
+    do {
+        return try extractMikakiPassportLinkOnlyFromCbor(cbor: cbor)
+    } catch {
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+}
