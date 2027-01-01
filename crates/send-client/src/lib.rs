@@ -2,6 +2,7 @@
 //! Strict, compact Rust client library for soraneSend eDelivery.
 
 pub mod file_safety;
+pub mod mikaki_intake;
 mod storage;
 pub use storage::{FileUpload, StorageBucket, StorageBucketRegistration, StorageBuckets};
 
