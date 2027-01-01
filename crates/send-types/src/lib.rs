@@ -777,6 +777,69 @@ pub struct DeliveryReceiptCredential {
     pub proof: ReceiptProof,
 }
 
+/// W3C VC Data Model v2.0 receipt type for versioned ruleset compliance attestations.
+pub const COMPLIANCE_RECEIPT_VC_TYPE: &str = "ComplianceReceiptCredential";
+
+/// Distinct attestation stages for compliance submissions so receipt, validation,
+/// and formal acceptance are never conflated.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComplianceAttestationStage {
+    /// Bytes were received only; does not imply validation success or formal acceptance.
+    Received,
+    /// Schema/policy validation executed against the bound ruleset; does not imply formal acceptance.
+    Verified,
+    /// Formal submission acknowledged by the receiving authority.
+    FormallySubmitted,
+}
+
+/// Schema URL and SHA-256 digest verified during compliance receipt issuance.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComplianceSchemaBinding {
+    pub role: String,
+    pub url: String,
+    pub sha256: String,
+}
+
+/// Immutable reference to the exact ruleset version and profile validated.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComplianceRulesetBinding {
+    pub regime: String,
+    pub baseline: String,
+    pub release: String,
+    pub version: String,
+    pub profile: String,
+    pub profile_sha256: String,
+    pub schema_url: String,
+    pub schema_sha256: String,
+}
+
+/// `credentialSubject` for a `ComplianceReceiptCredential`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComplianceReceiptSubject {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub envelope_id: String,
+    pub submission_id: String,
+    pub evidence_bundle_manifest_sha256: String,
+    pub ruleset: ComplianceRulesetBinding,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_schemas: Vec<ComplianceSchemaBinding>,
+    pub validation_passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_report_sha256: Option<String>,
+    pub attested_stage: ComplianceAttestationStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<u64>,
+}
+
 // Preserve explicit null so verification rejects it instead of treating it as absent.
 fn receipt_evidence<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
