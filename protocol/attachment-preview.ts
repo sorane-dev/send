@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Zero-knowledge, lazy-loaded WebAssembly attachment preview helpers for
- * `@sorane/xml` v0.13.0 (`sorane-dev/xml`: consolidated from `@sorane/gov-xml`; Japanese official/security/geospatial XML / SVG / ZIP / PDF + offline XMLDSig/XAdES-LTV/PAdES-LTV, ZIP-embedded PDF verification, XXE/XSLT/XSW audit & CDR disarming)
- * and `@sorane/mark` v1.2.0 (`sorane-dev/mark`: Markdown / `.procedure.md` / receipt certificates / guide chat).
+ * `@sorane/xml` v1.3.1 (`sorane-dev/xml`: consolidated from `@sorane/gov-xml`; Japanese official/security/geospatial XML / SVG / ZIP / PDF + offline XMLDSig/XAdES-LTV/PAdES-LTV, ZIP-embedded PDF verification, XXE/XSLT/XSW audit & CDR disarming)
+ * and `@sorane/mark` v1.4.0 (`sorane-dev/mark`: Markdown / `.procedure.md` / receipt certificates / guide chat).
  *
  * All document bytes stay strictly inside browser memory and render inside a
  * `<iframe sandbox="">` with scripts, network, and same-origin access disabled.
@@ -11,20 +11,20 @@
 export const PINNED_SORANE_MARK_RELEASE = {
   repo: 'sorane-dev/mark',
   govXmlRepo: 'sorane-dev/xml',
-  tag: 'v1.2.0',
-  govXmlTag: 'v0.13.0',
-  markVersion: '1.2.0',
-  govXmlVersion: '0.13.0',
-  typesetVersion: '0.3.1',
+  tag: 'v1.4.0',
+  govXmlTag: 'v1.3.1',
+  markVersion: '1.4.0',
+  govXmlVersion: '1.3.1',
+  typesetVersion: '1.7.0',
   assets: {
-    govXmlWasm: 'sorane-xml-0.13.0-wasm.tar.gz',
-    markWasm: 'sorane-mark-1.2.0-wasm.tar.gz',
-    typesetWasm: 'sorane-typeset-0.3.1-wasm.tar.gz',
+    govXmlWasm: 'sorane-xml-1.3.1-wasm.tar.gz',
+    markWasm: 'sorane-mark-1.4.0-wasm.tar.gz',
+    typesetWasm: 'sorane-typeset-1.7.0-wasm.tar.gz',
   },
   sha256: {
-    'sorane-xml-0.13.0-wasm.tar.gz': '73f29cb5851826e77a0583c68fd3adf9d80a08a076143cef15a4098ce72bbadf',
-    'sorane-mark-1.2.0-wasm.tar.gz': '8558392947435484d9ba6e2d204ca03a244f6e291a6f0fee1c3ab3d958fbdadd',
-    'sorane-typeset-0.3.1-wasm.tar.gz': '27ab952ddc8a0045bbf1a70bbae18e6d415e248757be0fb92db0309603e80f1c',
+    'sorane-xml-1.3.1-wasm.tar.gz': '18ca64435fdd3d64665b92208e8fa99fb03ef716cd2188e8b9f9f83ddbd4fc58',
+    'sorane-mark-1.4.0-wasm.tar.gz': 'cbee7a753ec3daf78ed789f9156068376541be71fa625b80540d7de56dafc1c8',
+    'sorane-typeset-1.7.0-wasm.tar.gz': '17264d0eca57738af142cb188d89cd9034836a8c3887ec24dce7192f55de216c',
   },
 } as const;
 
