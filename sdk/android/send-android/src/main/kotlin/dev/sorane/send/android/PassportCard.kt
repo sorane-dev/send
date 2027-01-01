@@ -107,7 +107,7 @@ internal fun readSavedPassport(
  * Reads only `EF.DG1`, `EF.SOD`, and optional `EF.DG11` for Mikaki's `link_only` intake contract.
  * Never selects or reads `EF.DG2` portraits.
  */
-fun readPassportForMikakiLinkOnly(
+internal fun readPassportForMikakiLinkOnly(
     mrzLine2: String,
     card: CardTransport,
     maxTransceiveLength: Int,
