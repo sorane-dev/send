@@ -74,7 +74,13 @@ private const val GUIDE_TAB = 2
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity, onOpenProcedure: (String) -> Unit) {
+fun SendAppScreen(
+    viewModel: SendViewModel,
+    activity: ComponentActivity,
+    mikakiLinkCompleted: Boolean = false,
+    onConsumeMikakiLinkCompleted: () -> Unit = {},
+    onOpenProcedure: (String) -> Unit,
+) {
     val state by viewModel.uiState.collectAsState()
     var selectedTab by rememberSaveable { mutableIntStateOf(CHATS_TAB) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
@@ -92,6 +98,17 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity, onOpenP
         if (msg != null) {
             snackbarHostState.showSnackbar(msg)
             viewModel.clearBanner()
+        }
+    }
+
+    LaunchedEffect(mikakiLinkCompleted) {
+        if (mikakiLinkCompleted) {
+            selectedTab = WALLET_TAB
+            viewModel.refreshWalletIndex()
+            onConsumeMikakiLinkCompleted()
+            snackbarHostState.showSnackbar(
+                "Mikaki の確認画面から戻りました。連携状態は Mikaki（/identity）で確認できます。",
+            )
         }
     }
 

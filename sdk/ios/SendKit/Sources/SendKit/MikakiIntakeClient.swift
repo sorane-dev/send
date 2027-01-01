@@ -40,6 +40,10 @@ public struct MikakiPassportLinkOnlyResponse: Equatable, Sendable {
 }
 
 public enum MikakiIntakeContract {
+    public static let defaultIssuerOrigin = "https://auth.mikaki.org"
+    public static let linkCompletionHost = "send.sorane.dev"
+    public static let linkCompletionPath = "/identity/complete"
+    public static let linkCompletionURL = "https://send.sorane.dev/identity/complete"
     public static let passportIntakePath = "/identity/passport/intake"
     public static let passportApprovePath = "/identity/passport/approve"
     public static let dg1Bytes = 93
@@ -140,6 +144,20 @@ public enum MikakiIntakeContract {
             throw MikakiIntakeError.invalidIssuerOrigin
         }
         return "https://\(host)"
+    }
+
+    /// Validates an issuer origin and enforces strict host separation from `send.sorane.dev`.
+    public static func validateExternalIssuerOrigin(_ raw: String) throws -> String {
+        let origin = try validateIssuerOrigin(raw)
+        guard URL(string: origin)?.host?.lowercased() != linkCompletionHost else {
+            throw MikakiIntakeError.invalidIssuerOrigin
+        }
+        return origin
+    }
+
+    /// Matches only the exact stateless Universal Link completion cue.
+    public static func isLinkCompletionURL(_ raw: String) -> Bool {
+        raw == linkCompletionURL
     }
 
     /// Validates a `POST /identity/passport/intake` JSON body in `link_only` mode.

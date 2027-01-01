@@ -50,6 +50,11 @@ public struct SendAppScreen: View {
         }
         .tint(soraneBrandBlue)
         .onOpenURL { url in
+            if MikakiIntakeContract.isLinkCompletionURL(url.absoluteString) {
+                selectedTab = .wallet
+                viewModel.statusMessage = "Mikaki の確認画面から戻りました。連携状態は Mikaki（/identity）で確認できます。"
+                return
+            }
             if let route = ProcedureRoute.parse(url: url.absoluteString) {
                 activeRoute = route
             }

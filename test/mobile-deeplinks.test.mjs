@@ -18,7 +18,7 @@ test('dist/.well-known/apple-app-site-association covers guide, form, and spot U
   assert.ok(detail, 'applinks.details[0] must exist');
   assert.deepEqual(detail.appIDs, [EXPECTED_APPLE_APP_ID]);
   const paths = new Set((detail.components ?? []).map((c) => c['/']));
-  for (const required of ['/app/guide/*', '/app/guide', '/app/form/*', '/app/form', '/spot/*', '/spot']) {
+  for (const required of ['/app/guide/*', '/app/guide', '/app/form/*', '/app/form', '/spot/*', '/spot', '/identity/complete']) {
     assert.ok(paths.has(required), `Missing AASA component path: ${required}`);
   }
   assert.deepEqual(aasa.webcredentials?.apps, [EXPECTED_APPLE_APP_ID]);
@@ -39,6 +39,7 @@ test('dist/.well-known/assetlinks.json and AndroidManifest.xml authorize dev.sor
   assert.match(manifest, /android:host="send\.sorane\.dev"/);
   assert.match(manifest, /\/app\/guide\//);
   assert.match(manifest, /\/app\/form\//);
+  assert.match(manifest, /\/identity\/complete/);
 });
 
 test('iOS/macOS entitlements and project.yml align with Associated Domains and SendKit defaultPortalRelay is public', () => {

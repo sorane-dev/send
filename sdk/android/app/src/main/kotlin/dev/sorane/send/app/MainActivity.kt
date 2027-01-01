@@ -10,18 +10,21 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.sorane.send.MikakiIntakeContract
 import dev.sorane.send.onlineProcedureId
 import dev.sorane.send.procedurePortalLink
 
 class MainActivity : ComponentActivity() {
     private var formId by mutableStateOf<String?>(null)
     private var portalUrl by mutableStateOf<String?>(null)
+    private var mikakiLinkCompleted by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState != null) {
             formId = savedInstanceState.getString("formId")
             portalUrl = savedInstanceState.getString("portalUrl")
+            mikakiLinkCompleted = savedInstanceState.getBoolean("mikakiLinkCompleted", false)
         } else {
             handleIncomingIntent(intent)
         }
@@ -51,7 +54,12 @@ class MainActivity : ComponentActivity() {
                     }
                     else -> {
                         val vm: SendViewModel = viewModel()
-                        SendAppScreen(vm, this@MainActivity) { formId = it }
+                        SendAppScreen(
+                            vm,
+                            this@MainActivity,
+                            mikakiLinkCompleted = mikakiLinkCompleted,
+                            onConsumeMikakiLinkCompleted = { mikakiLinkCompleted = false },
+                        ) { formId = it }
                     }
                 }
             }
@@ -66,11 +74,18 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("formId", formId)
         outState.putString("portalUrl", portalUrl)
+        outState.putBoolean("mikakiLinkCompleted", mikakiLinkCompleted)
         super.onSaveInstanceState(outState)
     }
 
     private fun handleIncomingIntent(intent: Intent) {
         val data = intent.takeIf { it.action == Intent.ACTION_VIEW }?.dataString ?: return
+        if (MikakiIntakeContract.isMikakiLinkCompletionUrl(data)) {
+            mikakiLinkCompleted = true
+            portalUrl = null
+            formId = null
+            return
+        }
         if (procedurePortalLink(data) != null) {
             portalUrl = data
             formId = null

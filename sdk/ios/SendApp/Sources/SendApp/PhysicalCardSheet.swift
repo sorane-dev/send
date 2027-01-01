@@ -12,7 +12,10 @@ struct PhysicalCardSheet: View {
     @State private var licencePin2: String = ""
     @State private var includePortrait: Bool
     @State private var collectPassportEvidence: Bool = true
+    @State private var passportLinkToMikaki: Bool = false
+    @State private var mikakiIssuerOrigin: String = MikakiIntakeContract.defaultIssuerOrigin
     @State private var isReading: Bool = false
+    @State private var isSubmittingMikaki: Bool = false
     @State private var discardReadResult = false
     @State private var cardData: PhysicalCardData?
     @State private var errorMessage: String?
@@ -37,6 +40,7 @@ struct PhysicalCardSheet: View {
                     .onChange(of: selectedKind) { next in
                         wipeSensitiveState()
                         includePortrait = next == .drivingLicence
+                        passportLinkToMikaki = false
                         errorMessage = nil
                     }
 
@@ -59,19 +63,39 @@ struct PhysicalCardSheet: View {
                             SecureField("暗証番号2（4桁）", text: $licencePin2)
                         }
                     case .passport:
+                        Picker("旅券の利用目的", selection: $passportLinkToMikaki) {
+                            Text("ウォレット保存").tag(false)
+                            Text("Mikaki 連携").tag(true)
+                        }
+                        .pickerStyle(.segmented)
                         TextField("MRZ 下段（44文字）", text: $accessCode)
                             .autocorrectionDisabled()
-                        Toggle("旅券データをローカル控えとして保存", isOn: $collectPassportEvidence)
+                        if passportLinkToMikaki {
+                            Text("顔写真（DG2）は読み取らず送信しません。EF.DG1・EF.SOD（および取得可能な場合のみ EF.DG11）を検証のために一時送信し、システムブラウザで本人確認・連携承認を開きます。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            TextField("Mikaki サーバー（HTTPS オリジン）", text: $mikakiIssuerOrigin)
+                                .autocorrectionDisabled()
+                        } else {
+                            Toggle("旅券データをローカル控えとして保存", isOn: $collectPassportEvidence)
+                        }
                     }
                 }
 
-                .disabled(isReading || cardData != nil)
+                .disabled(isReading || isSubmittingMikaki || cardData != nil)
 
                 Section {
-                    Button(isReading ? "NFC読み取り中…" : "NFCスキャンを開始") {
-                        Task { await startRead() }
+                    if selectedKind == .passport && passportLinkToMikaki {
+                        Button(isSubmittingMikaki ? "Mikaki で検証中…" : (isReading ? "NFC読み取り中…" : "NFCスキャンして Mikaki へ送信")) {
+                            Task { await startMikakiPassportLink() }
+                        }
+                        .disabled(isReading || isSubmittingMikaki || cardData != nil || !canStartMikakiLink)
+                    } else {
+                        Button(isReading ? "NFC読み取り中…" : "NFCスキャンを開始") {
+                            Task { await startRead() }
+                        }
+                        .disabled(isReading || isSubmittingMikaki || cardData != nil || !canStart)
                     }
-                    .disabled(isReading || cardData != nil || !canStart)
                 }
 
                 if let data = cardData {
@@ -138,10 +162,10 @@ struct PhysicalCardSheet: View {
                 }
             }
             .onChange(of: scenePhase) { newPhase in
-                if newPhase != .active {
+                if newPhase != .active && !isSubmittingMikaki {
                     wipeSensitiveState()
                 }
-                if newPhase == .background { discardReadResult = true }
+                if newPhase == .background && !isSubmittingMikaki { discardReadResult = true }
             }
             .onDisappear {
                 discardReadResult = true
@@ -167,6 +191,50 @@ struct PhysicalCardSheet: View {
             includePortrait: includePortrait,
             licencePin2: licencePin2.isEmpty ? nil : licencePin2
         )
+    }
+
+    private var canStartMikakiLink: Bool {
+        let input = accessCode.isEmpty ? nil : accessCode
+        let originValid = (try? MikakiIntakeContract.validateExternalIssuerOrigin(
+            mikakiIssuerOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+        )) != nil
+        return PhysicalCardKind.passport.acceptsAccessCode(input) && originValid
+    }
+
+    @MainActor
+    private func startMikakiPassportLink() async {
+        guard !isReading, !isSubmittingMikaki, canStartMikakiLink else { return }
+        let input = accessCode
+        let trimmedOrigin = mikakiIssuerOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+        isReading = true
+        discardReadResult = false
+        errorMessage = nil
+        wipeSensitiveState()
+        defer {
+            isReading = false
+            isSubmittingMikaki = false
+        }
+        do {
+            let validatedOrigin = try MikakiIntakeContract.validateExternalIssuerOrigin(trimmedOrigin)
+            let payload = try await reader.readPassportForMikakiLinkOnly(mrzLine: input)
+            isReading = false
+            isSubmittingMikaki = true
+            let client = try MikakiIntakeClient(issuerOrigin: validatedOrigin)
+            let response = try await client.submitPassportLinkOnly(requestJSON: payload.requestJson)
+            let groupsLabel = response.checkedDataGroups.map { "DG\($0)" }.joined(separator: ", ")
+            let outcome = try await MikakiBrowserSession.openApprovalSession(url: response.approvalURL)
+            switch outcome {
+            case .completedReturnLink:
+                viewModel.statusMessage = "Mikaki での確認（\(groupsLabel)）から戻りました。連携状態は Mikaki（/identity）で確認できます。"
+            case .dismissed, .cancelled:
+                viewModel.statusMessage = "Mikaki の確認画面（\(groupsLabel)）を閉じました。連携状態は Mikaki（/identity）で確認できます。"
+            }
+            dismiss()
+        } catch let error as MikakiIntakeError {
+            errorMessage = MikakiBrowserSession.describeIntakeError(error)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     @MainActor

@@ -62,4 +62,35 @@ final class ProcedurePortalViewTests: XCTestCase {
         )
         XCTAssertTrue(session.walletCandidates(for: myNumberQuestion, profiles: [profile]).isEmpty)
     }
+
+    func testMikakiBrowserApprovalURLAndCompletionCueValidation() {
+        let txId = String(repeating: "A", count: 43)
+        XCTAssertTrue(
+            MikakiBrowserSession.validateApprovalURL(
+                URL(string: "https://auth.mikaki.org/identity/passport/approve?tx=\(txId)")!
+            )
+        )
+        for bad in [
+            "http://auth.mikaki.org/identity/passport/approve?tx=\(txId)",
+            "https://send.sorane.dev/identity/passport/approve?tx=\(txId)",
+            "https://auth.mikaki.org:8443/identity/passport/approve?tx=\(txId)",
+            "https://user@auth.mikaki.org/identity/passport/approve?tx=\(txId)",
+            "https://auth.mikaki.org/identity/passport/approve?tx=\(txId)#frag",
+            "https://auth.mikaki.org/identity/passport/approve?tx=\(txId)&extra=1",
+            "https://auth.mikaki.org/identity/passport/approve?tx=short",
+            "https://auth.mikaki.org/identity/approve?tx=\(txId)",
+            "https://AUTH.MIKAKI.ORG/identity/passport/approve?tx=\(txId)",
+        ] {
+            XCTAssertFalse(
+                MikakiBrowserSession.validateApprovalURL(URL(string: bad)!),
+                "expected rejection for \(bad)"
+            )
+        }
+        XCTAssertTrue(MikakiIntakeContract.isLinkCompletionURL("https://send.sorane.dev/identity/complete"))
+        XCTAssertFalse(MikakiIntakeContract.isLinkCompletionURL("https://send.sorane.dev/identity/complete?tx=\(txId)"))
+        XCTAssertThrowsError(try MikakiIntakeContract.validateExternalIssuerOrigin("https://send.sorane.dev"))
+        let errMessage = MikakiBrowserSession.describeIntakeError(.verificationFailed)
+        XCTAssertFalse(errMessage.isEmpty)
+        XCTAssertFalse(errMessage.contains(txId))
+    }
 }

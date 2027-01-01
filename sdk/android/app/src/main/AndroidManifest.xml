@@ -24,6 +24,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="send.sorane.dev" android:path="/app/form/" />
                 <data android:scheme="https" android:host="send.sorane.dev" android:path="/app/guide/" />
+                <data android:scheme="https" android:host="send.sorane.dev" android:path="/identity/complete" />
             </intent-filter>
         </activity>
     </application>

@@ -593,6 +593,12 @@ fun WalletTab(
                     }
                 }
             },
+            onMikakiLinkLaunched = { checkedGroups ->
+                scanOpen = false
+                rescanKind = null
+                val groupsLabel = checkedGroups.joinToString(", ") { "DG$it" }
+                notice = "Mikaki での検証（$groupsLabel）が完了し、ブラウザの確認画面を開きました。連携状態は Mikaki（/identity）で確認できます。"
+            },
         )
     }
 }

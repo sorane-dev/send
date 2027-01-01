@@ -68,6 +68,31 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
         )
     }
 
+    /// Reads only `EF.DG1`, `EF.SOD`, and optional `EF.DG11` for Mikaki's `link_only` intake contract.
+    /// Never selects or reads `EF.DG2` portraits.
+    public func readPassportForMikakiLinkOnly(mrzLine: String) async throws -> MikakiPassportLinkOnlyPayload {
+        guard PhysicalCardKind.passport.acceptsAccessCode(mrzLine),
+              let parsed = parsePassportAccessKey(mrzLine)
+        else {
+            throw PhysicalCardReadError(reason: .invalidAccessCode)
+        }
+
+        #if canImport(CoreNFC) && os(iOS)
+        guard NFCTagReaderSession.readingAvailable else {
+            throw PhysicalCardReadError(reason: .nfcUnavailable)
+        }
+        guard acquireReadLock() else {
+            throw PhysicalCardReadError(reason: .connectionLost)
+        }
+        defer { releaseReadLock() }
+
+        let sessionBridge = CoreNfcMikakiPassportSession(mrzLine2: parsed)
+        return try await sessionBridge.run()
+        #else
+        throw PhysicalCardReadError(reason: .nfcUnavailable)
+        #endif
+    }
+
     private func acquireReadLock() -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -295,6 +320,97 @@ private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate
                     }
                     session.alertMessage = "Card read complete."
                     self.finish(with: .success(result))
+                } catch {
+                    self.finish(with: .failure(error))
+                }
+            }
+        }
+    }
+}
+
+private final class CoreNfcMikakiPassportSession: NSObject, NFCTagReaderSessionDelegate, @unchecked Sendable {
+    private let mrzLine2: String
+
+    private let lock = NSLock()
+    private var session: NFCTagReaderSession?
+    private var continuation: CheckedContinuation<MikakiPassportLinkOnlyPayload, Error>?
+    private var completed = false
+    private var tagClaimed = false
+
+    init(mrzLine2: String) {
+        self.mrzLine2 = mrzLine2
+    }
+
+    func run() async throws -> MikakiPassportLinkOnlyPayload {
+        try await withCheckedThrowingContinuation { cont in
+            guard let nfcSession = NFCTagReaderSession(pollingOption: .iso14443, delegate: self) else {
+                cont.resume(throwing: PhysicalCardReadError(reason: .nfcUnavailable))
+                return
+            }
+            lock.lock()
+            self.continuation = cont
+            self.session = nfcSession
+            lock.unlock()
+
+            nfcSession.alertMessage = "Hold your iPhone near the passport."
+            nfcSession.begin()
+        }
+    }
+
+    private func finish(with result: Result<MikakiPassportLinkOnlyPayload, Error>) {
+        lock.lock()
+        guard !completed else {
+            lock.unlock()
+            return
+        }
+        completed = true
+        let activeSession = session
+        session = nil
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+
+        activeSession?.invalidate()
+        cont?.resume(with: result)
+    }
+
+    func tagReaderSessionDidBecomeActive(_ session: NFCTagReaderSession) {}
+
+    func tagReaderSession(_ session: NFCTagReaderSession, didInvalidateWithError error: Error) {
+        if let nfcErr = error as? NFCReaderError, nfcErr.code == .readerSessionInvalidationErrorSessionTimeout {
+            finish(with: .failure(PhysicalCardReadError(reason: .timedOut)))
+        } else {
+            finish(with: .failure(PhysicalCardReadError(reason: .connectionLost)))
+        }
+    }
+
+    func tagReaderSession(_ session: NFCTagReaderSession, didDetect tags: [NFCTag]) {
+        guard let first = tags.first, case let .iso7816(isoTag) = first else {
+            return
+        }
+        lock.lock()
+        if completed || tagClaimed {
+            lock.unlock()
+            return
+        }
+        tagClaimed = true
+        lock.unlock()
+
+        session.connect(to: first) { error in
+            if error != nil {
+                self.finish(with: .failure(PhysicalCardReadError(reason: .connectionLost)))
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let transport = CoreNfcIso7816TagTransport(tag: isoTag)
+                do {
+                    let payload = try SendKit.readPassportForMikakiLinkOnly(
+                        mrzLine2: self.mrzLine2,
+                        card: transport,
+                        maxTransceiveLength: 261
+                    )
+                    session.alertMessage = "Passport read complete."
+                    self.finish(with: .success(payload))
                 } catch {
                     self.finish(with: .failure(error))
                 }

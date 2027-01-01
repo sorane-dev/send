@@ -40,6 +40,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import dev.sorane.send.MikakiIntakeClient
+import dev.sorane.send.MikakiIntakeContract
+import dev.sorane.send.MikakiIntakeException
 import dev.sorane.send.android.PasskeyPortraitStore
 import dev.sorane.send.android.PhysicalCardData
 import dev.sorane.send.android.PhysicalCardKind
@@ -57,6 +60,7 @@ internal fun PhysicalCardDialog(
     onDismiss: () -> Unit,
     onSaveCard: (PhysicalCardData) -> Unit,
     onSavePassport: (PhysicalCardData) -> Unit,
+    onMikakiLinkLaunched: (List<Int>) -> Unit = {},
 ) {
     val reader = remember(activity) { PhysicalCardReader(activity) }
     val scope = rememberCoroutineScope()
@@ -64,10 +68,14 @@ internal fun PhysicalCardDialog(
     var accessCode by remember { mutableStateOf("") }
     var includePortrait by remember { mutableStateOf(initialKind == PhysicalCardKind.DRIVING_LICENCE) }
     var collectPassportEvidence by remember { mutableStateOf(true) }
+    var passportLinkToMikaki by remember { mutableStateOf(false) }
+    var mikakiIssuerOrigin by remember { mutableStateOf(MikakiIntakeContract.DEFAULT_MIKAKI_ISSUER_ORIGIN) }
     var licencePin2 by remember { mutableStateOf("") }
     var licenceWithoutPin by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<PhysicalCardData?>(null) }
     var failure by remember { mutableStateOf<PhysicalCardReadException?>(null) }
+    var failureMessage by remember { mutableStateOf<String?>(null) }
+    var statusNote by remember { mutableStateOf<String?>(null) }
     var availability by remember { mutableStateOf(reader.availability) }
     var job by remember { mutableStateOf<Job?>(null) }
 
@@ -80,6 +88,8 @@ internal fun PhysicalCardDialog(
                 result?.clearPassportEvidence()
                 result = null
                 failure = null
+                failureMessage = null
+                statusNote = null
             }
             if (event == Lifecycle.Event.ON_RESUME) availability = reader.availability
         }
@@ -121,7 +131,10 @@ internal fun PhysicalCardDialog(
                                         licencePin2 = ""
                                         includePortrait = option == PhysicalCardKind.DRIVING_LICENCE
                                         failure = null
+                                        failureMessage = null
+                                        statusNote = null
                                         licenceWithoutPin = false
+                                        passportLinkToMikaki = false
                                         kind = option
                                     }
                                 },
@@ -138,11 +151,61 @@ internal fun PhysicalCardDialog(
                     }
 
                     if (kind == PhysicalCardKind.PASSPORT && availability == null && !reading) {
-                        FilterChip(
-                            selected = collectPassportEvidence,
-                            onClick = { collectPassportEvidence = !collectPassportEvidence },
-                            label = { Text("旅券データをローカル控えとして保存") },
-                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FilterChip(
+                                selected = !passportLinkToMikaki,
+                                onClick = {
+                                    passportLinkToMikaki = false
+                                    failure = null
+                                    failureMessage = null
+                                },
+                                label = { Text("端末ウォレットに保存") },
+                            )
+                            FilterChip(
+                                selected = passportLinkToMikaki,
+                                onClick = {
+                                    passportLinkToMikaki = true
+                                    failure = null
+                                    failureMessage = null
+                                },
+                                label = { Text("Mikaki へ本人確認連携") },
+                            )
+                        }
+                        if (passportLinkToMikaki) {
+                            Text(
+                                "顔写真（DG2）は読み取らず送信しません。EF.DG1・EF.SOD（および取得可能な場合のみ EF.DG11）を検証のために一時送信し、システムブラウザで本人確認・連携承認を開きます。",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            val originInvalid = remember(mikakiIssuerOrigin) {
+                                runCatching { MikakiIntakeContract.validateExternalIssuerOrigin(mikakiIssuerOrigin.trim()) }.isFailure
+                            }
+                            OutlinedTextField(
+                                value = mikakiIssuerOrigin,
+                                onValueChange = { mikakiIssuerOrigin = it },
+                                label = { Text("Mikaki サーバー（HTTPS オリジン）") },
+                                isError = originInvalid,
+                                supportingText = if (originInvalid) {
+                                    { Text("send.sorane.dev 以外の HTTPS オリジンを入力してください。") }
+                                } else {
+                                    null
+                                },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    autoCorrectEnabled = false,
+                                ),
+                            )
+                        } else {
+                            FilterChip(
+                                selected = collectPassportEvidence,
+                                onClick = { collectPassportEvidence = !collectPassportEvidence },
+                                label = { Text("旅券データをローカル控えとして保存") },
+                            )
+                        }
                     }
 
                     if (kind == PhysicalCardKind.DRIVING_LICENCE && availability == null && !reading) {
@@ -180,7 +243,10 @@ internal fun PhysicalCardDialog(
                     when {
                         reading -> {
                             LinearProgressIndicator(Modifier.fillMaxWidth())
-                            Text("読取が完了するまで、カードを端末のNFCアンテナにかざしたままお待ちください。")
+                            Text(
+                                statusNote
+                                    ?: "読取が完了するまで、カードを端末のNFCアンテナにかざしたままお待ちください。",
+                            )
                         }
                         availability == Reason.NFC_DISABLED -> {
                             Text("NFCがオフになっています。設定から有効にしてください。")
@@ -248,9 +314,9 @@ internal fun PhysicalCardDialog(
                     }
 
                     if (!reading) {
-                        failure?.let {
+                        (failureMessage ?: failure?.description(kind))?.let {
                             Text(
-                                text = it.description(kind),
+                                text = it,
                                 color = MaterialTheme.colorScheme.error,
                                 style = MaterialTheme.typography.bodySmall,
                             )
@@ -309,10 +375,19 @@ internal fun PhysicalCardDialog(
             } else if (availability == null && !blocked) {
                 val input = if (licenceWithoutPin) null else accessCode
                 val pin2 = licencePin2.takeIf { kind == PhysicalCardKind.DRIVING_LICENCE && includePortrait && !licenceWithoutPin }
+                val linkingPassportToMikaki = kind == PhysicalCardKind.PASSPORT && passportLinkToMikaki
+                val validatedOrigin = remember(linkingPassportToMikaki, mikakiIssuerOrigin) {
+                    if (linkingPassportToMikaki) {
+                        runCatching { MikakiIntakeContract.validateExternalIssuerOrigin(mikakiIssuerOrigin.trim()) }.getOrNull()
+                    } else {
+                        null
+                    }
+                }
                 val canStart = if (kind == PhysicalCardKind.MY_NUMBER_CARD) {
                     kind.acceptsAccessCode(input)
                 } else {
-                    kind.acceptsAccessCode(input, includePortrait, pin2)
+                    kind.acceptsAccessCode(input, includePortrait, pin2) &&
+                        (!linkingPassportToMikaki || validatedOrigin != null)
                 }
                 Button(
                     enabled = !reading && canStart,
@@ -320,31 +395,49 @@ internal fun PhysicalCardDialog(
                         accessCode = ""
                         licencePin2 = ""
                         failure = null
+                        failureMessage = null
+                        statusNote = null
                         val readJob = scope.launch(start = CoroutineStart.LAZY) {
                             try {
-                                result = when {
-                                    kind == PhysicalCardKind.MY_NUMBER_CARD -> reader.readMyNumberForWallet(
-                                        inputPin = checkNotNull(input),
-                                    )
-                                    kind == PhysicalCardKind.PASSPORT && collectPassportEvidence ->
-                                        reader.readPassportForStorage(checkNotNull(input))
-                                    else -> reader.read(
-                                        kind = kind,
-                                        accessCode = input,
-                                        includePortrait = includePortrait,
-                                        licencePin2 = pin2,
-                                    )
+                                if (linkingPassportToMikaki) {
+                                    val origin = checkNotNull(validatedOrigin)
+                                    val payload = reader.readPassportForMikakiLinkOnly(checkNotNull(input))
+                                    statusNote = "Mikaki で電子旅券の署名を検証しています…"
+                                    val response = MikakiIntakeClient(origin).submitPassportLinkOnly(payload.requestJson)
+                                    val opened = MikakiBrowserLauncher.openApprovalInSystemBrowser(activity, response.approvalUrl)
+                                    if (!opened) {
+                                        failureMessage = "システムブラウザを開けませんでした。"
+                                    } else {
+                                        onMikakiLinkLaunched(response.checkedDataGroups)
+                                    }
+                                } else {
+                                    result = when {
+                                        kind == PhysicalCardKind.MY_NUMBER_CARD -> reader.readMyNumberForWallet(
+                                            inputPin = checkNotNull(input),
+                                        )
+                                        kind == PhysicalCardKind.PASSPORT && collectPassportEvidence ->
+                                            reader.readPassportForStorage(checkNotNull(input))
+                                        else -> reader.read(
+                                            kind = kind,
+                                            accessCode = input,
+                                            includePortrait = includePortrait,
+                                            licencePin2 = pin2,
+                                        )
+                                    }
                                 }
                             } catch (error: PhysicalCardReadException) {
                                 failure = error
+                            } catch (error: MikakiIntakeException) {
+                                failureMessage = MikakiBrowserLauncher.describeIntakeError(error)
                             } finally {
+                                statusNote = null
                                 job = null
                             }
                         }
                         job = readJob
                         readJob.start()
                     },
-                ) { Text("スキャン開始") }
+                ) { Text(if (linkingPassportToMikaki) "スキャンして Mikaki へ送信" else "スキャン開始") }
             }
         },
         dismissButton = {
