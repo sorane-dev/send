@@ -1177,6 +1177,70 @@ public func FfiConverterTypeIdentityInfo_lift(_ buf: RustBuffer) throws -> Ident
 }
 
 
+public struct MikakiPassportLinkOnlyPayload: Equatable, Hashable {
+    public var attributes: PassportDg1
+    /**
+     * Canonical `POST /identity/passport/intake` JSON body with `mode: "link_only"` and zero DG2 bytes.
+     */
+    public var requestJson: String
+    public var checkedDataGroups: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(attributes: PassportDg1, 
+        /**
+         * Canonical `POST /identity/passport/intake` JSON body with `mode: "link_only"` and zero DG2 bytes.
+         */requestJson: String, checkedDataGroups: Data) {
+        self.attributes = attributes
+        self.requestJson = requestJson
+        self.checkedDataGroups = checkedDataGroups
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MikakiPassportLinkOnlyPayload: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMikakiPassportLinkOnlyPayload: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MikakiPassportLinkOnlyPayload {
+        return
+            try MikakiPassportLinkOnlyPayload(
+                attributes: FfiConverterTypePassportDg1.read(from: &buf), 
+                requestJson: FfiConverterString.read(from: &buf), 
+                checkedDataGroups: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MikakiPassportLinkOnlyPayload, into buf: inout [UInt8]) {
+        FfiConverterTypePassportDg1.write(value.attributes, into: &buf)
+        FfiConverterString.write(value.requestJson, into: &buf)
+        FfiConverterData.write(value.checkedDataGroups, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMikakiPassportLinkOnlyPayload_lift(_ buf: RustBuffer) throws -> MikakiPassportLinkOnlyPayload {
+    return try FfiConverterTypeMikakiPassportLinkOnlyPayload.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMikakiPassportLinkOnlyPayload_lower(_ value: MikakiPassportLinkOnlyPayload) -> RustBuffer {
+    return FfiConverterTypeMikakiPassportLinkOnlyPayload.lower(value)
+}
+
+
 public struct OpenedEnvelopeInfo: Equatable, Hashable {
     public var envelopeId: String
     public var senderDid: String
@@ -2878,6 +2942,18 @@ public func verifyX5chainP256Jwk(x5chainDer: [Data], trustedIacaPems: [String], 
     )
 })
 }
+/**
+ * Extracts `EF.DG1`, `EF.SOD`, and optional `EF.DG11` from a local CBOR passport copy for Mikaki's
+ * `link_only` intake contract. Strictly strips `EF.DG2` and all other data groups.
+ */
+public func extractMikakiPassportLinkOnlyFromCbor(cbor: Data)throws  -> MikakiPassportLinkOnlyPayload  {
+    return try  FfiConverterTypeMikakiPassportLinkOnlyPayload_lift(try rustCallWithError(FfiConverterTypePassportReadError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_extract_mikaki_passport_link_only_from_cbor(
+        FfiConverterData.lower(cbor),uniffiCallStatus
+    )
+})
+}
 public func inspectPassportEvidence(cbor: Data)throws  -> PassportDg1  {
     return try  FfiConverterTypePassportDg1_lift(try rustCallWithError(FfiConverterTypePassportReadError_lift) {
         uniffiCallStatus in
@@ -2900,6 +2976,20 @@ public func readPassportEvidence(mrzLine2: String, transport: PassportTransport,
     return try  FfiConverterTypePassportEvidence_lift(try rustCallWithError(FfiConverterTypePassportReadError_lift) {
         uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_read_passport_evidence(
+        FfiConverterString.lower(mrzLine2),
+        FfiConverterCallbackInterfacePassportTransport_lower(transport),
+        FfiConverterUInt32.lower(maxTransceiveLength),uniffiCallStatus
+    )
+})
+}
+/**
+ * Reads only `EF.DG1`, `EF.SOD`, and optional `EF.DG11` for Mikaki's `link_only` intake contract.
+ * Never selects or reads `EF.DG2` portraits or any other data group.
+ */
+public func readPassportMikakiLinkOnly(mrzLine2: String, transport: PassportTransport, maxTransceiveLength: UInt32)throws  -> MikakiPassportLinkOnlyPayload  {
+    return try  FfiConverterTypeMikakiPassportLinkOnlyPayload_lift(try rustCallWithError(FfiConverterTypePassportReadError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_read_passport_mikaki_link_only(
         FfiConverterString.lower(mrzLine2),
         FfiConverterCallbackInterfacePassportTransport_lower(transport),
         FfiConverterUInt32.lower(maxTransceiveLength),uniffiCallStatus
@@ -3063,6 +3153,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_verify_x5chain_p256_jwk() != 36443) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_extract_mikaki_passport_link_only_from_cbor() != 11632) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence() != 18813) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3070,6 +3163,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_read_passport_evidence() != 17276) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_read_passport_mikaki_link_only() != 60344) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_method_chunkdecryptorsession_decrypt_chunk() != 30283) {

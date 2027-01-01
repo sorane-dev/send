@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 package dev.sorane.send.android
 
+import uniffi.send_crypto_ffi.MikakiPassportLinkOnlyPayload
 import uniffi.send_crypto_ffi.PassportDg1
 import uniffi.send_crypto_ffi.PassportReadException
 import uniffi.send_crypto_ffi.PassportTransport
+import uniffi.send_crypto_ffi.extractMikakiPassportLinkOnlyFromCbor
 import uniffi.send_crypto_ffi.inspectPassportEvidence
 import uniffi.send_crypto_ffi.readPassportDg1
 import uniffi.send_crypto_ffi.readPassportEvidence
+import uniffi.send_crypto_ffi.readPassportMikakiLinkOnly
 
 private val mrzWeights = intArrayOf(7, 3, 1)
 
@@ -96,6 +99,54 @@ internal fun readSavedPassport(
     inspect: (ByteArray) -> PassportDg1 = ::inspectPassportEvidence,
 ): PhysicalCardData? = try {
     inspect(evidence).toCardData()
+} catch (_: PassportReadException.InvalidData) {
+    null
+}
+
+/**
+ * Reads only `EF.DG1`, `EF.SOD`, and optional `EF.DG11` for Mikaki's `link_only` intake contract.
+ * Never selects or reads `EF.DG2` portraits.
+ */
+internal fun readPassportForMikakiLinkOnly(
+    mrzLine2: String,
+    card: CardTransport,
+    maxTransceiveLength: Int,
+): MikakiPassportLinkOnlyPayload {
+    var transportError: PhysicalCardReadException? = null
+    val transport = object : PassportTransport {
+        override fun transceive(command: ByteArray): ByteArray? {
+            return try {
+                card.exchange(command)
+            } catch (error: PhysicalCardReadException) {
+                transportError = error
+                null
+            } finally {
+                command.fill(0)
+            }
+        }
+    }
+    return try {
+        readPassportMikakiLinkOnly(mrzLine2, transport, maxTransceiveLength.toUInt())
+    } catch (error: PassportReadException) {
+        transportError?.let { throw it }
+        val reason = when (error) {
+            is PassportReadException.AccessFailed -> PhysicalCardReadException.Reason.PASSPORT_ACCESS_FAILED
+            is PassportReadException.InvalidData -> PhysicalCardReadException.Reason.INVALID_CARD_DATA
+            is PassportReadException.UnsupportedPace -> PhysicalCardReadException.Reason.UNSUPPORTED_PASSPORT
+        }
+        throw PhysicalCardReadException(reason)
+    }
+}
+
+/**
+ * Extracts `EF.DG1`, `EF.SOD`, and optional `EF.DG11` from a local CBOR passport copy,
+ * strictly stripping `EF.DG2` portraits and all other data groups.
+ */
+fun extractMikakiPassportLinkOnly(
+    evidence: ByteArray,
+    extract: (ByteArray) -> MikakiPassportLinkOnlyPayload = ::extractMikakiPassportLinkOnlyFromCbor,
+): MikakiPassportLinkOnlyPayload? = try {
+    extract(evidence)
 } catch (_: PassportReadException.InvalidData) {
     null
 }

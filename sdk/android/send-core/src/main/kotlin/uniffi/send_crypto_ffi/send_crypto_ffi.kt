@@ -849,11 +849,15 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_verify_x5chain_p256_jwk(
     ): Int
+    external fun uniffi_send_crypto_ffi_checksum_func_extract_mikaki_passport_link_only_from_cbor(
+    ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_read_passport_dg1(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_read_passport_evidence(
+    ): Int
+    external fun uniffi_send_crypto_ffi_checksum_func_read_passport_mikaki_link_only(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_method_chunkdecryptorsession_decrypt_chunk(
     ): Int
@@ -1007,11 +1011,15 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_send_crypto_ffi_fn_func_verify_x5chain_p256_jwk(`x5chainDer`: RustBuffer.ByValue,`trustedIacaPems`: RustBuffer.ByValue,`nowUnixSec`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_send_crypto_ffi_fn_func_extract_mikaki_passport_link_only_from_cbor(`cbor`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(`cbor`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_read_passport_dg1(`mrzLine2`: RustBuffer.ByValue,`transport`: Long,`maxTransceiveLength`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_read_passport_evidence(`mrzLine2`: RustBuffer.ByValue,`transport`: Long,`maxTransceiveLength`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_send_crypto_ffi_fn_func_read_passport_mikaki_link_only(`mrzLine2`: RustBuffer.ByValue,`transport`: Long,`maxTransceiveLength`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun ffi_send_crypto_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1273,6 +1281,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_x5chain_p256_jwk() and 0xFFFF) != 36443) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_send_crypto_ffi_checksum_func_extract_mikaki_passport_link_only_from_cbor() and 0xFFFF) != 11632) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence() and 0xFFFF) != 18813) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1280,6 +1291,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_read_passport_evidence() and 0xFFFF) != 17276) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_send_crypto_ffi_checksum_func_read_passport_mikaki_link_only() and 0xFFFF) != 60344) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_send_crypto_ffi_checksum_method_chunkdecryptorsession_decrypt_chunk() and 0xFFFF) != 30283) {
@@ -2426,6 +2440,52 @@ public object FfiConverterTypeIdentityInfo: FfiConverterRustBuffer<IdentityInfo>
     override fun write(value: IdentityInfo, buf: ByteBuffer) {
             FfiConverterString.write(value.`did`, buf)
             FfiConverterString.write(value.`keyHash`, buf)
+    }
+}
+
+
+
+data class MikakiPassportLinkOnlyPayload (
+    var `attributes`: PassportDg1
+    , 
+    /**
+     * Canonical `POST /identity/passport/intake` JSON body with `mode: "link_only"` and zero DG2 bytes.
+     */
+    var `requestJson`: kotlin.String
+    , 
+    var `checkedDataGroups`: kotlin.ByteArray
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMikakiPassportLinkOnlyPayload: FfiConverterRustBuffer<MikakiPassportLinkOnlyPayload> {
+    override fun read(buf: ByteBuffer): MikakiPassportLinkOnlyPayload {
+        return MikakiPassportLinkOnlyPayload(
+            FfiConverterTypePassportDg1.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MikakiPassportLinkOnlyPayload) = (
+            FfiConverterTypePassportDg1.allocationSize(value.`attributes`) +
+            FfiConverterString.allocationSize(value.`requestJson`) +
+            FfiConverterByteArray.allocationSize(value.`checkedDataGroups`)
+    )
+
+    override fun write(value: MikakiPassportLinkOnlyPayload, buf: ByteBuffer) {
+            FfiConverterTypePassportDg1.write(value.`attributes`, buf)
+            FfiConverterString.write(value.`requestJson`, buf)
+            FfiConverterByteArray.write(value.`checkedDataGroups`, buf)
     }
 }
 
@@ -4186,6 +4246,22 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     }
     
 
+        /**
+         * Extracts `EF.DG1`, `EF.SOD`, and optional `EF.DG11` from a local CBOR passport copy for Mikaki's
+         * `link_only` intake contract. Strictly strips `EF.DG2` and all other data groups.
+         */
+    @Throws(PassportReadException::class) fun `extractMikakiPassportLinkOnlyFromCbor`(`cbor`: kotlin.ByteArray): MikakiPassportLinkOnlyPayload {
+            return FfiConverterTypeMikakiPassportLinkOnlyPayload.lift(
+    uniffiRustCallWithError(PassportReadException) { _status ->
+    UniffiLib.uniffi_send_crypto_ffi_fn_func_extract_mikaki_passport_link_only_from_cbor(
+    
+        
+        FfiConverterByteArray.lower(`cbor`),_status)
+}
+    )
+    }
+    
+
     @Throws(PassportReadException::class) fun `inspectPassportEvidence`(`cbor`: kotlin.ByteArray): PassportDg1 {
             return FfiConverterTypePassportDg1.lift(
     uniffiRustCallWithError(PassportReadException) { _status ->
@@ -4216,6 +4292,24 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
             return FfiConverterTypePassportEvidence.lift(
     uniffiRustCallWithError(PassportReadException) { _status ->
     UniffiLib.uniffi_send_crypto_ffi_fn_func_read_passport_evidence(
+    
+        
+        FfiConverterString.lower(`mrzLine2`),
+        FfiConverterTypePassportTransport.lower(`transport`),
+        FfiConverterUInt.lower(`maxTransceiveLength`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Reads only `EF.DG1`, `EF.SOD`, and optional `EF.DG11` for Mikaki's `link_only` intake contract.
+         * Never selects or reads `EF.DG2` portraits or any other data group.
+         */
+    @Throws(PassportReadException::class) fun `readPassportMikakiLinkOnly`(`mrzLine2`: kotlin.String, `transport`: PassportTransport, `maxTransceiveLength`: kotlin.UInt): MikakiPassportLinkOnlyPayload {
+            return FfiConverterTypeMikakiPassportLinkOnlyPayload.lift(
+    uniffiRustCallWithError(PassportReadException) { _status ->
+    UniffiLib.uniffi_send_crypto_ffi_fn_func_read_passport_mikaki_link_only(
     
         
         FfiConverterString.lower(`mrzLine2`),
