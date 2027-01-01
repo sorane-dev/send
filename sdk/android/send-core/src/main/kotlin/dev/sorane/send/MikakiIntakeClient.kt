@@ -51,6 +51,10 @@ data class MikakiPassportLinkOnlyResponse(
 )
 
 object MikakiIntakeContract {
+    const val DEFAULT_MIKAKI_ISSUER_ORIGIN = "https://auth.mikaki.org"
+    const val MIKAKI_LINK_COMPLETION_HOST = "send.sorane.dev"
+    const val MIKAKI_LINK_COMPLETION_PATH = "/identity/complete"
+    const val MIKAKI_LINK_COMPLETION_URL = "https://send.sorane.dev/identity/complete"
     const val MIKAKI_PASSPORT_INTAKE_PATH = "/identity/passport/intake"
     const val MIKAKI_PASSPORT_APPROVE_PATH = "/identity/passport/approve"
     const val DG1_BYTES = 93
@@ -136,6 +140,18 @@ object MikakiIntakeContract {
         }
         return "https://$lower"
     }
+
+    /** Validates an issuer origin and enforces strict host separation from `send.sorane.dev`. */
+    fun validateExternalIssuerOrigin(raw: String): String {
+        val origin = validateIssuerOrigin(raw)
+        if (URI(origin).host.lowercase() == MIKAKI_LINK_COMPLETION_HOST) {
+            throw MikakiIntakeException(MikakiIntakeErrorReason.INVALID_ISSUER_ORIGIN)
+        }
+        return origin
+    }
+
+    /** Matches only the exact stateless App Link completion cue. */
+    fun isMikakiLinkCompletionUrl(raw: String): Boolean = raw == MIKAKI_LINK_COMPLETION_URL
 
     /**
      * Validates a `POST /identity/passport/intake` JSON body in `link_only` mode.

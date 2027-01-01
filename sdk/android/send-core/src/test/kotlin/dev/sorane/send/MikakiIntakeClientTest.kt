@@ -147,4 +147,29 @@ class MikakiIntakeClientTest {
             server.close()
         }
     }
+
+    @Test
+    fun enforcesExternalIssuerSeparationAndExactCompletionCue() {
+        assertEquals(
+            "https://auth.mikaki.org",
+            MikakiIntakeContract.validateExternalIssuerOrigin(MikakiIntakeContract.DEFAULT_MIKAKI_ISSUER_ORIGIN),
+        )
+        assertEquals(
+            MikakiIntakeErrorReason.INVALID_ISSUER_ORIGIN,
+            assertFailsWith<MikakiIntakeException> {
+                MikakiIntakeContract.validateExternalIssuerOrigin("https://send.sorane.dev")
+            }.reason,
+        )
+        assertTrue(MikakiIntakeContract.isMikakiLinkCompletionUrl("https://send.sorane.dev/identity/complete"))
+        for (bad in listOf(
+            "https://send.sorane.dev/identity/complete/",
+            "https://send.sorane.dev/identity/complete?tx=1",
+            "https://send.sorane.dev/identity/complete#frag",
+            "http://send.sorane.dev/identity/complete",
+            "https://SEND.SORANE.DEV/identity/complete",
+            "https://auth.mikaki.org/identity/complete",
+        )) {
+            assertFalse(MikakiIntakeContract.isMikakiLinkCompletionUrl(bad), "expected false for $bad")
+        }
+    }
 }

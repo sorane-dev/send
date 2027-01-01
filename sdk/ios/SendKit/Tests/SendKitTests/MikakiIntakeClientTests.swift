@@ -151,4 +151,25 @@ final class MikakiIntakeClientTests: XCTestCase {
         }
         XCTAssertEqual(card.commands.count, 2)
     }
+
+    func testEnforcesExternalIssuerSeparationAndExactCompletionCue() {
+        XCTAssertEqual(
+            try MikakiIntakeContract.validateExternalIssuerOrigin(MikakiIntakeContract.defaultIssuerOrigin),
+            "https://auth.mikaki.org"
+        )
+        XCTAssertThrowsError(try MikakiIntakeContract.validateExternalIssuerOrigin("https://send.sorane.dev")) { err in
+            XCTAssertEqual(err as? MikakiIntakeError, .invalidIssuerOrigin)
+        }
+        XCTAssertTrue(MikakiIntakeContract.isLinkCompletionURL("https://send.sorane.dev/identity/complete"))
+        for bad in [
+            "https://send.sorane.dev/identity/complete/",
+            "https://send.sorane.dev/identity/complete?tx=1",
+            "https://send.sorane.dev/identity/complete#frag",
+            "http://send.sorane.dev/identity/complete",
+            "https://SEND.SORANE.DEV/identity/complete",
+            "https://auth.mikaki.org/identity/complete",
+        ] {
+            XCTAssertFalse(MikakiIntakeContract.isLinkCompletionURL(bad), "expected false for \(bad)")
+        }
+    }
 }

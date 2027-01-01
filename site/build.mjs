@@ -808,6 +808,7 @@ const appleAppSiteAssociation = {
         { '/': '/app/form', comment: 'Online E2EE form root' },
         { '/': '/spot/*', comment: 'Spot intake links' },
         { '/': '/spot', comment: 'Spot intake root' },
+        { '/': '/identity/complete', comment: 'Mikaki link_only approval completion cue' },
       ],
     }],
   },

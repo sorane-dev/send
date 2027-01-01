@@ -13,6 +13,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.send_crypto_ffi.MikakiPassportLinkOnlyPayload
 import java.io.IOException
 import kotlin.coroutines.resumeWithException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -62,6 +63,30 @@ class PhysicalCardReader(private val activity: Activity) {
 
     suspend fun readPassportForStorage(mrzLine: String): PhysicalCardData =
         read(PhysicalCardKind.PASSPORT, mrzLine, false, null, false, null, false, true)
+
+    /**
+     * Reads only `EF.DG1`, `EF.SOD`, and optional `EF.DG11` for Mikaki's `link_only` intake contract.
+     * Never selects or reads `EF.DG2` portraits.
+     */
+    suspend fun readPassportForMikakiLinkOnly(mrzLine: String): MikakiPassportLinkOnlyPayload =
+        withContext(Dispatchers.Main.immediate) {
+            if (!PhysicalCardKind.PASSPORT.acceptsAccessCode(mrzLine)) {
+                throw PhysicalCardReadException(Reason.INVALID_ACCESS_CODE)
+            }
+            val parsedMrz = parsePassportAccessKey(mrzLine)
+                ?: throw PhysicalCardReadException(Reason.INVALID_ACCESS_CODE)
+            availability?.let { throw PhysicalCardReadException(it) }
+            check(!reading) { "A card read session is already active" }
+            reading = true
+            try {
+                withTimeoutOrNull(45_000) {
+                    readMikakiPassportOnce(checkNotNull(adapter), parsedMrz)
+                }
+                    ?: throw PhysicalCardReadException(Reason.TIMED_OUT)
+            } finally {
+                reading = false
+            }
+        }
 
     private suspend fun read(
         kind: PhysicalCardKind,
@@ -174,6 +199,81 @@ class PhysicalCardReader(private val activity: Activity) {
                                 continuation.resume(data) { _, discarded, _ -> discarded.clearPassportEvidence() }
                             } else {
                                 data.clearPassportEvidence()
+                            }
+                        },
+                        onFailure = { err ->
+                            if (resumed.compareAndSet(false, true)) {
+                                continuation.resumeWithException(err)
+                            }
+                        },
+                    )
+                }
+                try {
+                    nfc.enableReaderMode(
+                        activity, callback,
+                        NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK,
+                        Bundle().apply { putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 250) },
+                    )
+                } catch (_: IllegalStateException) {
+                    if (resumed.compareAndSet(false, true)) {
+                        continuation.resumeWith(Result.failure(PhysicalCardReadException(availability ?: Reason.NFC_UNAVAILABLE)))
+                    }
+                }
+            }
+        } finally {
+            stopped.set(true)
+            runCatching { nfc.disableReaderMode(activity) }
+            withContext(NonCancellable + Dispatchers.IO) {
+                active.getAndSet(null)?.let { runCatching { it.close() } }
+            }
+        }
+    }
+
+    private suspend fun readMikakiPassportOnce(
+        nfc: NfcAdapter,
+        passportMrzLine: String,
+    ): MikakiPassportLinkOnlyPayload {
+        val claimed = AtomicBoolean()
+        val stopped = AtomicBoolean()
+        val resumed = AtomicBoolean()
+        val active = AtomicReference<IsoDep?>()
+        try {
+            return suspendCancellableCoroutine { continuation ->
+                continuation.invokeOnCancellation { stopped.set(true) }
+                val callback = NfcAdapter.ReaderCallback { tag ->
+                    val iso = IsoDep.get(tag) ?: return@ReaderCallback
+                    if (!claimed.compareAndSet(false, true)) return@ReaderCallback
+                    active.set(iso)
+                    val outcome = runCatching {
+                        if (stopped.get()) throw PhysicalCardReadException(Reason.CONNECTION_LOST)
+                        iso.connect()
+                        iso.timeout = 5_000
+                        val transport = CardTransport { command ->
+                            if (stopped.get()) throw PhysicalCardReadException(Reason.CONNECTION_LOST)
+                            try {
+                                iso.transceive(command)
+                            } catch (_: IOException) {
+                                throw PhysicalCardReadException(Reason.CONNECTION_LOST)
+                            }
+                        }
+                        dev.sorane.send.android.readPassportForMikakiLinkOnly(
+                            passportMrzLine,
+                            transport,
+                            iso.maxTransceiveLength,
+                        )
+                    }.recoverCatching { error ->
+                        throw when (error) {
+                            is PhysicalCardReadException -> error
+                            is IOException -> PhysicalCardReadException(Reason.CONNECTION_LOST)
+                            is Exception -> PhysicalCardReadException(Reason.INVALID_CARD_DATA)
+                            else -> error
+                        }
+                    }
+                    active.getAndSet(null)?.let { runCatching { it.close() } }
+                    outcome.fold(
+                        onSuccess = { payload ->
+                            if (resumed.compareAndSet(false, true)) {
+                                continuation.resume(payload) { _, _, _ -> }
                             }
                         },
                         onFailure = { err ->
